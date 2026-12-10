@@ -11,8 +11,8 @@ make              # Build everything: Linux + Windows + Java collector
 make linux        # Linux native agent only (dist/linux/jvmmonitor.so)
 make windows      # Windows native agent only (dist/windows/jvmmonitor.dll)
 make java         # Java collector only (dist/jvmmonitor.jar)
+make java-agent   # Java agent only (dist/jvmmonitor-agent.jar)
 make clean        # Clean all build artifacts
-cd java-agent && mvn package   # Java agent (dist/jvmmonitor-agent.jar)
 ```
 
 Install all build deps (Ubuntu/Debian):
@@ -25,7 +25,8 @@ If `javac` is not on PATH: `export JAVA_HOME=/path/to/jdk`
 ## Test Commands
 
 ```bash
-make test         # Run all tests (36 C + 120 Java)
+make test         # Run all tests (50 C + 141 Java collector)
+cd java-agent && mvn test   # Java agent tests (32)
 make test-c       # C agent unit tests only
 make test-java    # Java collector tests only (mvn test in collector/)
 cd collector && mvn test -Dtest=ProtocolDecoderTest   # Single test class
@@ -48,14 +49,20 @@ C tests use a custom framework in `agent/test/test_main.c`. Java tests use JUnit
 - Instrumentation resource counters add ~2μs per method call (ThreadMXBean queries)
 
 ### Native Agent (C) - TCP Server — Linux/Windows
-- Version: 1.2.0. Entry points: `Agent_OnLoad` / `Agent_OnAttach` / `Agent_OnUnload`
+- Version: 1.3.0. Entry points: `Agent_OnLoad` / `Agent_OnAttach` / `Agent_OnUnload`
 - Lock-free SPSC ring buffer (uint32_t head/tail, spinlock-safe for SIGPROF) → TCP transport
 - Wire protocol: big-endian binary, 10-byte header (magic `0x4A564D4D`, version, type, length)
 - Protocol constants must stay in sync: `agent/include/jvmmon/protocol.h` ↔ `collector/.../protocol/ProtocolConstants.java`
-- Crash handler: auto-saves diagnostic dump on VMDeath/signal. Signal handler uses ONLY async-signal-safe functions (write, open, close)
+- Crash handler: saves a diagnostic dump on JVMTI ResourceExhausted (`jvmmonitor-oom-<ts>.txt`, max 1/min); on VMDeath only with agent option `shutdowndump=true` (normal exit writes nothing). Never install SIGSEGV/SIGBUS/SIGFPE/SIGILL handlers: HotSpot uses them internally (implicit null checks, stack banging, safepoint polls) and replacing them kills the JVM
+- Producers: ring buffer is SPSC, so all pushes go through `agent_send_message` (CAS spinlock). The SIGPROF handler must use `agent_send_message_try` (never spins, drops the sample)
+- All JVM-attached native threads use `AttachCurrentThreadAsDaemon` (non-daemon threads keep the JVM alive). Transport send/recv threads are attached too, so command handlers can use JNI/JVMTI
+- Thread IDs on the wire are `java.lang.Thread.getId()` (never a jthread reference address)
+- Poll loops sleep with `jvmmon_sleep_while(&running, ms)` so stop/detach/VMDeath return within ~100 ms
 - Capabilities: per-capability graceful degradation (each capability requested individually, missing ones skipped)
 - Runtime injection (Agent_OnAttach) fully supported: AttachCurrentThread in thread_monitor and cpu_sampler, PushLocalFrame in jmx_reader. Produces Memory, Threads, CPU Usage, OS Metrics, GC events, Thread CPU.
 - Auto-activated modules at startup (Dashboard data always available): `os`, `threadcpu`, `network`
+- Agent options: `key=value` or `key:value`, comma-separated (`key:value` is required with `jcmd JVMTI.agent_load`, which swallows `key=value`)
+- Late-attach CPU sample thread ids: native thread field of java.lang.Thread (`eetop` HotSpot, `threadRef` OpenJ9) maps JNIEnv to Thread.getId(); other VMs send 0 for pre-existing threads
 - JNI method ID caching: memory_monitor, jmx_reader, exception_tracker, finalizer_tracker resolve FindClass/GetMethodID once, reuse every poll cycle
 - PushLocalFrame/PopLocalFrame in all JNI-heavy functions (jmx_reader, finalizer_tracker, native_mem, string_table, gc_detail)
 - EINTR/EAGAIN retry in socket send/recv (platform_linux.c)
@@ -67,7 +74,8 @@ C tests use a custom framework in `agent/test/test_main.c`. Java tests use JUnit
 - JMX Browser: responds to `DIAG_CMD_JMX_LIST_MBEANS` (0x33) and `DIAG_CMD_JMX_GET_ATTRS` (0x34) via JNI MBeanServer calls
 
 ### Java Agent - TCP Server — Any JVM Platform
-- Version: 1.2.0. Entry points: `premain` / `agentmain`
+- Version: 1.3.0. Entry points: `premain` / `agentmain`
+- Build: javac 12+ cannot target Java 6, so the `java12plus` POM profile emits Java 8 bytecode; build with JDK 8-11 for Java 6/7 bytecode
 - Pure Java using `java.lang.management` MXBeans + `java.lang.instrument` + Javassist (shaded)
 - Same binary TCP protocol as C agent — collector works unchanged
 - 14 modules: memory, gc, threads, cpu_usage, thread_cpu, os, classloaders, jit, cpu_sampler, histogram, deadlock, instrumentation, jvmconfig, web_probe
@@ -77,6 +85,12 @@ C tests use a custom framework in `agent/test/test_main.c`. Java tests use JUnit
 - JMS Extended probe: ConnectionFactory.createConnection, Connection.start/close, createSession, Session.close/commit/rollback, createProducer/Consumer/Queue/Topic, QueueBrowser, Message.acknowledge
 - Resource counters per instrumented method: allocatedBytes (ThreadMXBean.getThreadAllocatedBytes), blockedTimeMs, waitedTimeMs, cpuTimeNs (ThreadMXBean.getCurrentThreadCpuTime) — captured via ThreadLocal push/pop in InstrumentationRecorder
 - ClassPool created fresh per transform (no classloader leak); interfaces and native methods skipped
+- Probe matching includes subtypes (a class matches if it extends/implements a target), so interface targets (JDBC, JMS, Quartz...) fire on implementations
+- JDK bootstrap/platform classes (FileInputStream, Socket, HttpURLConnection impl, Timer...) are instrumented through `boot/BootBridge`, installed only when disk_io/socket_io/http/scheduling is activated. Java 9+: renamed to `java.lang.JvmMonitorBootBridge` and defined in java.base by `BootClassDefiner`, loaded in an isolated loader so `java.lang` is opened only to that helper's module (no bootstrap-path append, so no CDS warning). Java 8 / failure: `appendToBootstrapClassLoaderSearch` fallback; agent threads are suppressed so the agent's own I/O is never recorded
+- CPU sampler (on-demand `cpu_sampler` module, enabled by the collector's profiler Start via `AgentConnection.setCpuSampling`) samples only RUNNABLE non-agent threads whose CPU time advanced since the previous sample
+- Injected code must not read method locals inside `addCatch` (Javassist does not expose them); timing lives in the recorder's per-thread frame stack
+- Stop/Detach retransform the instrumented classes back to their original bytecode
+- Payloads over 8192 bytes are dropped by MessageQueue; writers apply UTF-8 byte budgets
 - Web Probe: automatic browser user action capture via Servlet bytecode injection + BeaconBridge (System.properties cross-classloader bridge)
 - JvmConfigCollector: sends `RuntimeMXBean.getInputArguments()` + key system properties as `MSG_JVM_CONFIG` at startup (core)
 - JMX Browser: handles `DIAG_CMD_JMX_LIST_MBEANS` / `DIAG_CMD_JMX_GET_ATTRS` via ManagementFactory.getPlatformMBeanServer(), decomposes CompositeData into `attr.subkey` pairs
@@ -86,7 +100,7 @@ C tests use a custom framework in `agent/test/test_main.c`. Java tests use JUnit
 - Limitations: no AsyncGetCallTrace (uses dumpAllThreads fallback), no breakpoints, no field watch, no native memory tracking, no per-socket byte counters (no NetworkCollector)
 
 ### Collector (Java) - TCP Client
-- Package: `it.denzosoft.jvmmonitor`. Version: 1.2.0
+- Package: `it.denzosoft.jvmmonitor`. Version: 1.3.0 — single source `it.denzosoft.jvmmonitor.Version` (keep in sync with pom.xml)
 - Source compatibility: Java 1.6 (no diamond, no lambda, no try-with-resources)
 - Zero external runtime dependencies
 - Includes DenzoSOFT Java Decompiler sources (`it.denzosoft.javadecompiler`, 139 files)

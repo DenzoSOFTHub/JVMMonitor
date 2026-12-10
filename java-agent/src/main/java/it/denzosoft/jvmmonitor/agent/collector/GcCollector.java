@@ -7,9 +7,13 @@ import it.denzosoft.jvmmonitor.agent.util.AgentLogger;
 
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
+import java.lang.management.MemoryPoolMXBean;
+import java.lang.management.MemoryType;
 import java.lang.management.MemoryUsage;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import javax.management.Notification;
 import javax.management.NotificationListener;
 import javax.management.NotificationEmitter;
@@ -33,6 +37,9 @@ public class GcCollector implements Module {
     private final List registeredEmitters = new ArrayList();
     private final List registeredListeners = new ArrayList();
 
+    /* Names of the heap memory pools (MemoryType.HEAP), for heap before/after GC */
+    private volatile Set<String> heapPoolNames = new HashSet<String>();
+
     /* Polling fallback state */
     private long[] lastCounts;
     private long[] lastTimes;
@@ -50,6 +57,7 @@ public class GcCollector implements Module {
     public void activate(int level) {
         if (active) return;
         active = true;
+        heapPoolNames = findHeapPoolNames();
 
         List<GarbageCollectorMXBean> gcBeans = ManagementFactory.getGarbageCollectorMXBeans();
 
@@ -86,6 +94,7 @@ public class GcCollector implements Module {
 
         pollThread = new Thread(new Runnable() {
             public void run() {
+                it.denzosoft.jvmmonitor.agent.instrument.BootBridgeInstaller.suppressCurrentThread();
                 pollLoop();
             }
         }, "jvmmonitor-gc-poll");
@@ -168,20 +177,10 @@ public class GcCollector implements Module {
                             (javax.management.openmbean.TabularData) gcInfo.get("memoryUsageBeforeGc");
                     javax.management.openmbean.TabularData memAfter =
                             (javax.management.openmbean.TabularData) gcInfo.get("memoryUsageAfterGc");
-                    if (memBefore != null) {
-                        for (Object row : memBefore.values()) {
-                            CompositeData entry = (CompositeData) row;
-                            CompositeData usage = (CompositeData) entry.get("value");
-                            heapBefore += ((Long) usage.get("used")).longValue();
-                        }
-                    }
-                    if (memAfter != null) {
-                        for (Object row : memAfter.values()) {
-                            CompositeData entry = (CompositeData) row;
-                            CompositeData usage = (CompositeData) entry.get("value");
-                            heapAfter += ((Long) usage.get("used")).longValue();
-                        }
-                    }
+                    /* Only heap pools: Metaspace, CodeHeap, Compressed Class Space
+                     * are non-heap and must not be counted as heap */
+                    heapBefore = sumHeapUsed(memBefore);
+                    heapAfter = sumHeapUsed(memAfter);
                 } catch (Exception e) {
                     /* heap before/after not available */
                 }
@@ -194,6 +193,33 @@ public class GcCollector implements Module {
                 AgentLogger.debug("GC notification error: " + e.getMessage());
             }
         }
+    }
+
+    /** Sum the "used" of heap pools in a GcInfo memoryUsageBefore/AfterGc table. */
+    private long sumHeapUsed(javax.management.openmbean.TabularData table) {
+        if (table == null) return 0;
+        long sum = 0;
+        for (Object row : table.values()) {
+            CompositeData entry = (CompositeData) row;
+            Object poolName = entry.get("key");
+            if (poolName == null || !heapPoolNames.contains(poolName.toString())) continue;
+            CompositeData usage = (CompositeData) entry.get("value");
+            sum += ((Long) usage.get("used")).longValue();
+        }
+        return sum;
+    }
+
+    private static Set<String> findHeapPoolNames() {
+        Set<String> names = new HashSet<String>();
+        try {
+            List<MemoryPoolMXBean> pools = ManagementFactory.getMemoryPoolMXBeans();
+            for (int i = 0; i < pools.size(); i++) {
+                if (pools.get(i).getType() == MemoryType.HEAP) names.add(pools.get(i).getName());
+            }
+        } catch (Exception e) {
+            AgentLogger.debug("Cannot list memory pools: " + e.getMessage());
+        }
+        return names;
     }
 
     private void sendGcEvent(int gcType, long durationNanos, int gcCount, int fullGcCount) {
@@ -227,7 +253,7 @@ public class GcCollector implements Module {
                     .writeI64(0)             /* old gen before */
                     .writeI64(0)             /* old gen after */
                     .writeString("JMX")      /* cause */
-                    .writeDouble(0)          /* process CPU at GC */
+                    .writeI64(0)             /* process CPU at GC (fixed-point value * 1000) */
                     .buildMessage(MSG_GC_EVENT);
             queue.enqueue(msg);
         } catch (Exception e) {

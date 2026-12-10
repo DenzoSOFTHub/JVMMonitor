@@ -39,7 +39,7 @@ public class DashboardPanel extends JPanel {
         setLayout(new BorderLayout(5, 5));
         setBorder(BorderFactory.createEmptyBorder(5, 5, 5, 5));
 
-        summaryLabel = new JLabel("JVMMonitor v1.1.0 — not connected");
+        summaryLabel = new JLabel(it.denzosoft.jvmmonitor.Version.DISPLAY + " — not connected");
         summaryLabel.setFont(summaryLabel.getFont().deriveFont(Font.BOLD, 13f));
         add(summaryLabel, BorderLayout.NORTH);
 

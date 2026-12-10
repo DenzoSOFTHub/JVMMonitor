@@ -1,6 +1,9 @@
 /*
  * JVMMonitor - Lock-free SPSC Ring Buffer
  * Single-producer, single-consumer. Safe for use from signal handlers.
+ * There are many producer threads in the agent: callers MUST serialize
+ * ring_buffer_push() (agent_send_message / agent_send_message_try do this
+ * with a CAS spinlock). The only consumer is the transport send thread.
  */
 #ifndef JVMMON_RING_BUFFER_H
 #define JVMMON_RING_BUFFER_H

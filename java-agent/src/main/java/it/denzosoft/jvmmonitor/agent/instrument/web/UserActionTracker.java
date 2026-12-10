@@ -39,8 +39,11 @@ public final class UserActionTracker {
             String url = extractJsonString(json, "\"url\"");
             String dataBlock = extractJsonObject(json, "\"d\"");
 
-            /* Build context string from the action data */
-            String context = buildContext(type, dataBlock);
+            /* Build context string from the action data; bound every string so that
+             * the payload stays under ProtocolWriter.MAX_PAYLOAD */
+            String context = ProtocolWriter.truncateUtf8(buildContext(type, dataBlock), 4096);
+            type = type != null ? ProtocolWriter.truncateUtf8(type, 256) : null;
+            sid = sid != null ? ProtocolWriter.truncateUtf8(sid, 256) : null;
 
             ProtocolWriter.PayloadBuilder pb = ProtocolWriter.payload();
             pb.writeU64(ts > 0 ? ts : System.currentTimeMillis());

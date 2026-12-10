@@ -1,6 +1,7 @@
 /*
  * JVMMonitor - Lock-free SPSC Ring Buffer Implementation
  * Uses uint32_t head/tail to wrap safely at 2^32 (~136 years at 1000 msg/s).
+ * Producers must be serialized by the caller (see agent_send_message).
  */
 #include "jvmmon/ring_buffer.h"
 #include <string.h>

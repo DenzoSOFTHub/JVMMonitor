@@ -8,6 +8,8 @@
 #endif
 #include "jvmmon/platform.h"
 #include <time.h>
+#include <poll.h>
+#include <sched.h>
 
 /* ── Socket ─────────────────────────────────────────── */
 
@@ -91,6 +93,26 @@ void jvmmon_socket_close(jvmmon_socket_t sock) {
     }
 }
 
+void jvmmon_socket_shutdown(jvmmon_socket_t sock) {
+    if (sock != JVMMON_INVALID_SOCKET) {
+        shutdown((int)sock, SHUT_RDWR);
+    }
+}
+
+int jvmmon_socket_wait_readable(jvmmon_socket_t sock, int timeout_ms) {
+    struct pollfd pfd;
+    int r;
+    if (sock == JVMMON_INVALID_SOCKET) return -1;
+    pfd.fd = (int)sock;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    r = poll(&pfd, 1, timeout_ms);
+    if (r < 0) return (errno == EINTR) ? 0 : -1;
+    if (r == 0) return 0;
+    if (pfd.revents & POLLNVAL) return -1;
+    return 1;
+}
+
 int jvmmon_socket_set_nodelay(jvmmon_socket_t sock, int enabled) {
     int flag = enabled ? 1 : 0;
     return setsockopt((int)sock, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
@@ -140,11 +162,35 @@ jvmmon_socket_t jvmmon_socket_accept(jvmmon_socket_t server_sock) {
 /* ── Thread ─────────────────────────────────────────── */
 
 int jvmmon_thread_create(jvmmon_thread_t *thread, jvmmon_thread_fn fn, void *arg) {
-    return pthread_create(&thread->handle, NULL, fn, arg);
+    int rc = pthread_create(&thread->handle, NULL, fn, arg);
+    thread->started = (rc == 0) ? 1 : 0;
+    return rc;
 }
 
 void jvmmon_thread_join(jvmmon_thread_t *thread) {
+    if (thread == NULL || !thread->started) return;
+    thread->started = 0;
+    if (pthread_equal(thread->handle, pthread_self())) {
+        /* Joining ourselves would deadlock: let the thread clean up on exit */
+        pthread_detach(thread->handle);
+        return;
+    }
     pthread_join(thread->handle, NULL);
+}
+
+void jvmmon_thread_detach(jvmmon_thread_t *thread) {
+    if (thread == NULL || !thread->started) return;
+    thread->started = 0;
+    pthread_detach(thread->handle);
+}
+
+int jvmmon_thread_is_current(const jvmmon_thread_t *thread) {
+    if (thread == NULL || !thread->started) return 0;
+    return pthread_equal(thread->handle, pthread_self()) ? 1 : 0;
+}
+
+void jvmmon_thread_yield(void) {
+    sched_yield();
 }
 
 uint64_t jvmmon_thread_id(void) {
@@ -188,6 +234,15 @@ void jvmmon_sleep_ms(int ms) {
     ts.tv_sec = ms / 1000;
     ts.tv_nsec = (ms % 1000) * 1000000L;
     nanosleep(&ts, NULL);
+}
+
+void jvmmon_sleep_while(volatile int32_t *flag, int ms) {
+    /* Sleep in short slices so stop/detach does not wait a full poll interval */
+    while (ms > 0 && jvmmon_atomic_load(flag)) {
+        int slice = ms < 100 ? ms : 100;
+        jvmmon_sleep_ms(slice);
+        ms -= slice;
+    }
 }
 
 /* ── Atomics ────────────────────────────────────────── */

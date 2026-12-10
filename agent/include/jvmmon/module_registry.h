@@ -28,6 +28,10 @@ typedef struct {
     void               *ctx;
     /* Auto-disable timer */
     uint64_t            auto_disable_at;  /* 0 = no auto-disable */
+    /* Level the agent itself keeps the module at (auto-activated at startup,
+     * e.g. Dashboard modules). A timed enable at a level <= base_level is
+     * permanent, and an expiring timer reverts to base_level instead of 0. */
+    int                 base_level;
 } jvmmon_module_t;
 
 struct module_registry {
@@ -54,6 +58,9 @@ void module_registry_set_overhead(module_registry_t *mr, const char *name,
 /* Enable a module at a specific level with optional target and duration */
 int module_registry_enable(module_registry_t *mr, const char *name,
                            int level, const char *target, int duration_sec);
+
+/* Enable a module permanently and make 'level' its base level (see base_level) */
+int module_registry_enable_base(module_registry_t *mr, const char *name, int level);
 
 /* Disable a module (returns to level 0) */
 int module_registry_disable(module_registry_t *mr, const char *name);

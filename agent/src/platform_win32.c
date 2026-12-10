@@ -78,6 +78,26 @@ void jvmmon_socket_close(jvmmon_socket_t sock) {
     }
 }
 
+void jvmmon_socket_shutdown(jvmmon_socket_t sock) {
+    if (sock != JVMMON_INVALID_SOCKET) {
+        shutdown((SOCKET)sock, SD_BOTH);
+    }
+}
+
+int jvmmon_socket_wait_readable(jvmmon_socket_t sock, int timeout_ms) {
+    fd_set rfds;
+    struct timeval tv;
+    int r;
+    if (sock == JVMMON_INVALID_SOCKET) return -1;
+    FD_ZERO(&rfds);
+    FD_SET((SOCKET)sock, &rfds);
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    r = select(0, &rfds, NULL, NULL, &tv);
+    if (r == SOCKET_ERROR) return -1;
+    return r > 0 ? 1 : 0;
+}
+
 int jvmmon_socket_set_nodelay(jvmmon_socket_t sock, int enabled) {
     BOOL flag = enabled ? TRUE : FALSE;
     return setsockopt((SOCKET)sock, IPPROTO_TCP, TCP_NODELAY,
@@ -146,20 +166,41 @@ int jvmmon_thread_create(jvmmon_thread_t *thread, jvmmon_thread_fn fn, void *arg
     if (ctx == NULL) return -1;
     ctx->fn = fn;
     ctx->arg = arg;
-    thread->handle = CreateThread(NULL, 0, win_thread_trampoline, ctx, 0, NULL);
+    thread->started = 0;
+    thread->handle = CreateThread(NULL, 0, win_thread_trampoline, ctx, 0, &thread->id);
     if (thread->handle == NULL) {
         free(ctx);
         return -1;
     }
+    thread->started = 1;
     return 0;
 }
 
 void jvmmon_thread_join(jvmmon_thread_t *thread) {
-    if (thread->handle != NULL) {
+    if (thread == NULL || !thread->started || thread->handle == NULL) return;
+    thread->started = 0;
+    if (thread->id != GetCurrentThreadId()) {
+        /* Never wait on ourselves: that would deadlock */
         WaitForSingleObject(thread->handle, INFINITE);
-        CloseHandle(thread->handle);
-        thread->handle = NULL;
     }
+    CloseHandle(thread->handle);
+    thread->handle = NULL;
+}
+
+void jvmmon_thread_detach(jvmmon_thread_t *thread) {
+    if (thread == NULL || !thread->started || thread->handle == NULL) return;
+    thread->started = 0;
+    CloseHandle(thread->handle);
+    thread->handle = NULL;
+}
+
+int jvmmon_thread_is_current(const jvmmon_thread_t *thread) {
+    if (thread == NULL || !thread->started) return 0;
+    return thread->id == GetCurrentThreadId() ? 1 : 0;
+}
+
+void jvmmon_thread_yield(void) {
+    SwitchToThread();
 }
 
 uint64_t jvmmon_thread_id(void) {
@@ -215,6 +256,15 @@ uint64_t jvmmon_time_millis(void) {
 
 void jvmmon_sleep_ms(int ms) {
     Sleep((DWORD)ms);
+}
+
+void jvmmon_sleep_while(volatile int32_t *flag, int ms) {
+    /* Sleep in short slices so stop/detach does not wait a full poll interval */
+    while (ms > 0 && jvmmon_atomic_load(flag)) {
+        int slice = ms < 100 ? ms : 100;
+        jvmmon_sleep_ms(slice);
+        ms -= slice;
+    }
 }
 
 /* ── Atomics ────────────────────────────────────────── */

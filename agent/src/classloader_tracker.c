@@ -17,6 +17,10 @@ typedef struct {
     char    loader_class[128];
 } loader_entry_t;
 
+/* Monotonic loader tag source: tags persist on loader objects across polls,
+ * so they must never be reused (only the poll thread touches this). */
+static jlong next_loader_tag = 100;
+
 static void collect_classloaders(classloader_tracker_t *ct) {
     jvmtiEnv *jvmti = ct->agent->jvmti;
     jclass *classes = NULL;
@@ -58,7 +62,7 @@ static void collect_classloaders(classloader_tracker_t *ct) {
             (*jvmti)->GetTag(jvmti, loader, &tag);
             if (tag == 0) {
                 /* New loader — assign tag */
-                tag = (jlong)(loader_count + 100);
+                tag = next_loader_tag++;
                 (*jvmti)->SetTag(jvmti, loader, tag);
             }
 
@@ -126,10 +130,25 @@ static void collect_classloaders(classloader_tracker_t *ct) {
 
 static void *poll_fn(void *arg) {
     classloader_tracker_t *ct = (classloader_tracker_t *)arg;
-    while (jvmmon_atomic_load(&ct->running)) {
-        collect_classloaders(ct);
-        jvmmon_sleep_ms(ct->interval_ms);
+    JNIEnv *env;
+
+    /* Live-phase JVMTI calls require an attached thread */
+    if (agent_attach_thread("JVMMonitor-ClassLoaders", &env) != 0) {
+        LOG_ERROR("Classloader tracker: failed to attach to JVM");
+        return NULL;
     }
+    while (jvmmon_atomic_load(&ct->running)) {
+        /* Release GetLoadedClasses local refs every iteration */
+        if ((*env)->PushLocalFrame(env, 64) == 0) {
+            collect_classloaders(ct);
+            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+            (*env)->PopLocalFrame(env, NULL);
+        } else if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+        jvmmon_sleep_while(&ct->running, ct->interval_ms);
+    }
+    (*ct->agent->jvm)->DetachCurrentThread(ct->agent->jvm);
     return NULL;
 }
 

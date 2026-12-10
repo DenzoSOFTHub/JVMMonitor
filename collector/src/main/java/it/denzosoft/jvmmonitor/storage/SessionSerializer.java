@@ -15,7 +15,11 @@ import java.util.zip.GZIPOutputStream;
 public final class SessionSerializer {
 
     private static final int MAGIC = 0x4A564D53;  /* "JVMS" */
-    private static final int VERSION = 1;
+    /* Version history:
+     *   1 - initial format
+     *   2 - exception message/causeClass/causeMessage; instrumentation paramsJson,
+     *       returnValueJson and resource counters (allocated, blocked, waited, CPU) */
+    private static final int VERSION = 2;
 
     /* Section markers */
     private static final byte SEC_MEMORY      = 1;
@@ -48,7 +52,13 @@ public final class SessionSerializer {
         long from = 0;  /* save everything */
 
         FileOutputStream fos = new FileOutputStream(file);
-        GZIPOutputStream gzos = new GZIPOutputStream(fos, 8192);
+        GZIPOutputStream gzos;
+        try {
+            gzos = new GZIPOutputStream(fos, 8192);
+        } catch (IOException e) {
+            fos.close();
+            throw e;
+        }
         DataOutputStream out = new DataOutputStream(new BufferedOutputStream(gzos, 8192));
 
         try {
@@ -114,6 +124,9 @@ public final class SessionSerializer {
                 out.writeInt(e.getTotalCaught());
                 out.writeInt(e.getTotalDropped());
                 writeString(out, e.getExceptionClass());
+                writeString(out, e.getMessage());          /* v2 */
+                writeString(out, e.getCauseClass());       /* v2 */
+                writeString(out, e.getCauseMessage());     /* v2 */
                 writeString(out, e.getThrowClass());
                 writeString(out, e.getThrowMethod());
                 out.writeLong(e.getThrowLocation());
@@ -326,6 +339,12 @@ public final class SessionSerializer {
                 out.writeLong(ie.getParentTraceId());
                 out.writeInt(ie.getDepth());
                 out.writeBoolean(ie.isException());
+                writeString(out, ie.getParamsJson());       /* v2 */
+                writeString(out, ie.getReturnValueJson());  /* v2 */
+                out.writeLong(ie.getAllocatedBytes());      /* v2 */
+                out.writeLong(ie.getBlockedTimeMs());       /* v2 */
+                out.writeLong(ie.getWaitedTimeMs());        /* v2 */
+                out.writeLong(ie.getCpuTimeNs());           /* v2 */
             }
 
             /* ── Queue Stats ───────────────── */
@@ -391,7 +410,14 @@ public final class SessionSerializer {
      */
     public static long load(EventStore store, File file) throws IOException {
         FileInputStream fis = new FileInputStream(file);
-        GZIPInputStream gzis = new GZIPInputStream(fis, 8192);
+        GZIPInputStream gzis;
+        try {
+            gzis = new GZIPInputStream(fis, 8192);
+        } catch (IOException e) {
+            /* Not a gzip file (or unreadable header): do not leak the file handle */
+            fis.close();
+            throw e;
+        }
         DataInputStream in = new DataInputStream(new BufferedInputStream(gzis, 8192));
 
         try {
@@ -448,6 +474,14 @@ public final class SessionSerializer {
                             int caught = in.readInt();
                             int dropped = in.readInt();
                             String excClass = readString(in);
+                            String excMessage = null;
+                            String causeClass = null;
+                            String causeMessage = null;
+                            if (version >= 2) {
+                                excMessage = readString(in);
+                                causeClass = readString(in);
+                                causeMessage = readString(in);
+                            }
                             String throwClass = readString(in);
                             String throwMethod = readString(in);
                             long throwLoc = in.readLong();
@@ -462,7 +496,8 @@ public final class SessionSerializer {
                                         readString(in), readString(in), in.readInt());
                             }
                             store.storeException(new ExceptionEvent(ts, thrown, caught, dropped,
-                                    excClass, throwClass, throwMethod, throwLoc,
+                                    excClass, excMessage, causeClass, causeMessage,
+                                    throwClass, throwMethod, throwLoc,
                                     isCaught, catchClass, catchMethod, frames));
                         }
                         break;
@@ -594,11 +629,33 @@ public final class SessionSerializer {
 
                     case SEC_INSTR:
                         for (int i = 0; i < count; i++) {
+                            long ts = in.readLong();
+                            int evType = in.readInt();
+                            long tid = in.readLong();
+                            String tName = readString(in);
+                            String cName = readString(in);
+                            String mName = readString(in);
+                            long durNanos = in.readLong();
+                            String ctx = readString(in);
+                            long traceId = in.readLong();
+                            long parentId = in.readLong();
+                            int depth = in.readInt();
+                            boolean isExc = in.readBoolean();
+                            String params = null;
+                            String retVal = null;
+                            long alloc = 0, blocked = 0, waited = 0, cpuNs = 0;
+                            if (version >= 2) {
+                                params = readString(in);
+                                retVal = readString(in);
+                                alloc = in.readLong();
+                                blocked = in.readLong();
+                                waited = in.readLong();
+                                cpuNs = in.readLong();
+                            }
                             store.storeInstrumentationEvent(new InstrumentationEvent(
-                                    in.readLong(), in.readInt(), in.readLong(), readString(in),
-                                    readString(in), readString(in), in.readLong(),
-                                    readString(in), in.readLong(), in.readLong(),
-                                    in.readInt(), in.readBoolean()));
+                                    ts, evType, tid, tName, cName, mName, durNanos,
+                                    ctx, traceId, parentId, depth, isExc,
+                                    params, retVal, alloc, blocked, waited, cpuNs));
                         }
                         break;
 

@@ -111,12 +111,14 @@ public class InstrumentationPanel extends JPanel {
         startBtn = new JButton("Start Instrumentation");
         startBtn.setBackground(new Color(50, 160, 50));
         startBtn.setForeground(Color.WHITE);
+        ColoredButtons.style(startBtn);
         startBtn.addActionListener(new ActionListener() {
             public void actionPerformed(ActionEvent e) { startInstrumentation(); }
         });
         stopBtn = new JButton("Stop");
         stopBtn.setBackground(new Color(200, 50, 50));
         stopBtn.setForeground(Color.WHITE);
+        ColoredButtons.style(stopBtn);
         stopBtn.setEnabled(false);
         stopBtn.addActionListener(new ActionListener() {
             public void actionPerformed(ActionEvent e) { stopInstrumentation(); }

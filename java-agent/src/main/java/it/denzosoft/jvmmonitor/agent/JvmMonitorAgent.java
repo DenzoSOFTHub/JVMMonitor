@@ -1,6 +1,7 @@
 package it.denzosoft.jvmmonitor.agent;
 
 import it.denzosoft.jvmmonitor.agent.collector.*;
+import it.denzosoft.jvmmonitor.agent.instrument.BootBridgeInstaller;
 import it.denzosoft.jvmmonitor.agent.module.ModuleRegistry;
 import it.denzosoft.jvmmonitor.agent.transport.TransportServer;
 import it.denzosoft.jvmmonitor.agent.util.AgentLogger;
@@ -46,7 +47,7 @@ public class JvmMonitorAgent {
         AgentConfig config = new AgentConfig(args);
         AgentLogger.setLevel(config.getLogLevel());
 
-        AgentLogger.info("JVMMonitor Java Agent v1.1.0 starting (port=" + config.getPort() + ")");
+        AgentLogger.info("JVMMonitor Java Agent v1.3.0 starting (port=" + config.getPort() + ")");
 
         /* Create transport server */
         transport = new TransportServer(config);
@@ -89,6 +90,7 @@ public class JvmMonitorAgent {
         if (shutdownHook == null) {
             shutdownHook = new Thread(new Runnable() {
                 public void run() {
+                    BootBridgeInstaller.suppressCurrentThread();
                     shutdown();
                 }
             }, "jvmmonitor-shutdown");
@@ -105,6 +107,8 @@ public class JvmMonitorAgent {
         AgentLogger.info("Agent shutting down — stopping all modules");
         if (modules != null) modules.deactivateAll();
         if (transport != null) transport.stop();
+        /* Bytecode already restored by deactivateAll(): drop the recorder handler */
+        BootBridgeInstaller.uninstall();
         transport = null;
         modules = null;
         AgentLogger.info("Agent shutdown complete — dormant (zero overhead). Re-attach to restart.");

@@ -93,6 +93,29 @@ public class ProtocolDecoderTest {
     }
 
     @Test
+    public void testDecodePayloadAboveAgentLimitIsAccepted() throws IOException {
+        byte[] big = new byte[ProtocolConstants.MAX_PAYLOAD * 4];
+        big[big.length - 1] = 0x42;
+        byte[] wire = buildMessage(ProtocolConstants.MSG_JMX_DATA, big);
+        EventMessage msg = new ProtocolDecoder(new ByteArrayInputStream(wire)).readMessage();
+        assertEquals(big.length, msg.getPayloadLength());
+        assertEquals(0x42, msg.readU8(big.length - 1));
+    }
+
+    @Test
+    public void testOversizedPayloadIsSkippedAndStreamStaysInSync() throws IOException {
+        ByteArrayOutputStream combined = new ByteArrayOutputStream();
+        combined.write(buildMessage(ProtocolConstants.MSG_JMX_DATA,
+                new byte[ProtocolDecoder.MAX_ACCEPTED_PAYLOAD + 1]));
+        combined.write(buildMessage(ProtocolConstants.MSG_HEARTBEAT, new byte[]{0x07}));
+        ProtocolDecoder decoder = new ProtocolDecoder(new ByteArrayInputStream(combined.toByteArray()));
+        EventMessage msg = decoder.readMessage();
+        assertEquals(MessageType.HEARTBEAT, msg.getType());
+        assertEquals(7, msg.readU8(0));
+        assertEquals(1, decoder.getSkippedMessageCount());
+    }
+
+    @Test
     public void testDecodeGcEventPayload() throws IOException {
         ByteArrayOutputStream payloadBaos = new ByteArrayOutputStream();
         DataOutputStream p = new DataOutputStream(payloadBaos);

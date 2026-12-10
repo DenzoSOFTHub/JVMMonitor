@@ -2,18 +2,26 @@ package it.denzosoft.jvmmonitor.agent.instrument;
 
 import java.lang.reflect.Array;
 import java.util.Collection;
+import java.util.IdentityHashMap;
 import java.util.Map;
 
 /**
  * Lightweight JSON serializer for method parameters and return values.
  * Handles: primitives, strings, arrays, collections, maps, and objects (via toString).
- * Each value is truncated to maxLength characters (-1 = no limit).
+ * Each value is truncated to maxLength characters (-1 = no limit; the agent still caps
+ * strings at MAX_UNLIMITED_CHARS since the wire payload cannot carry more).
+ * Nested containers are serialized up to MAX_DEPTH levels; containers already being
+ * serialized (self references, cycles) are written as "(cycle)".
  *
- * Thread-safe: no mutable state.
+ * Thread-safe: no shared mutable state.
  */
 public final class ParamSerializer {
 
     private static volatile int maxValueLength = 500;
+    /** Maximum nesting of arrays/collections/maps that are expanded. */
+    static final int MAX_DEPTH = 3;
+    /** Per-string cap applied when maxValueLength is -1 (unlimited). */
+    static final int MAX_UNLIMITED_CHARS = 8192;
     private static volatile boolean enabled = false;
 
     private ParamSerializer() {}
@@ -33,14 +41,19 @@ public final class ParamSerializer {
     public static String serializeParams(Object[] args) {
         if (!enabled || args == null || args.length == 0) return null;
 
-        StringBuilder sb = new StringBuilder(64);
-        sb.append('[');
-        for (int i = 0; i < args.length; i++) {
-            if (i > 0) sb.append(',');
-            serializeValue(sb, args[i]);
+        try {
+            StringBuilder sb = new StringBuilder(64);
+            IdentityHashMap visited = new IdentityHashMap();
+            sb.append('[');
+            for (int i = 0; i < args.length; i++) {
+                if (i > 0) sb.append(',');
+                serializeValue(sb, args[i], 1, visited);
+            }
+            sb.append(']');
+            return sb.toString();
+        } catch (Throwable t) {
+            return "[\"?\"]";
         }
-        sb.append(']');
-        return sb.toString();
     }
 
     /**
@@ -50,12 +63,16 @@ public final class ParamSerializer {
      */
     public static String serializeReturnValue(Object value) {
         if (!enabled) return null;
-        StringBuilder sb = new StringBuilder(32);
-        serializeValue(sb, value);
-        return sb.toString();
+        try {
+            StringBuilder sb = new StringBuilder(32);
+            serializeValue(sb, value, 0, new IdentityHashMap());
+            return sb.toString();
+        } catch (Throwable t) {
+            return "\"?\"";
+        }
     }
 
-    private static void serializeValue(StringBuilder sb, Object value) {
+    private static void serializeValue(StringBuilder sb, Object value, int depth, IdentityHashMap visited) {
         if (value == null) {
             sb.append("null");
             return;
@@ -87,21 +104,28 @@ public final class ParamSerializer {
             return;
         }
 
-        /* Array */
-        if (cls.isArray()) {
-            serializeArray(sb, value);
-            return;
-        }
-
-        /* Collection */
-        if (value instanceof Collection) {
-            serializeCollection(sb, (Collection) value);
-            return;
-        }
-
-        /* Map */
-        if (value instanceof Map) {
-            serializeMap(sb, (Map) value);
+        boolean container = cls.isArray() || value instanceof Collection || value instanceof Map;
+        if (container) {
+            if (visited.containsKey(value)) {
+                sb.append("\"(cycle)\"");
+                return;
+            }
+            if (depth >= MAX_DEPTH) {
+                sb.append("\"...\"");
+                return;
+            }
+            visited.put(value, Boolean.TRUE);
+            try {
+                if (cls.isArray()) {
+                    serializeArray(sb, value, depth + 1, visited);
+                } else if (value instanceof Collection) {
+                    serializeCollection(sb, (Collection) value, depth + 1, visited);
+                } else {
+                    serializeMap(sb, (Map) value, depth + 1, visited);
+                }
+            } finally {
+                visited.remove(value);
+            }
             return;
         }
 
@@ -109,21 +133,22 @@ public final class ParamSerializer {
         String str;
         try {
             str = value.toString();
-        } catch (Exception e) {
+        } catch (Throwable e) {
+            /* toString() may throw anything, including StackOverflowError on cyclic graphs */
             str = cls.getName() + "@" + Integer.toHexString(System.identityHashCode(value));
         }
         appendString(sb, str);
     }
 
-    private static void serializeArray(StringBuilder sb, Object arr) {
+    private static void serializeArray(StringBuilder sb, Object arr, int depth, IdentityHashMap visited) {
         int len = Array.getLength(arr);
         int show = Math.min(len, 20);
         sb.append('[');
         for (int i = 0; i < show; i++) {
             if (i > 0) sb.append(',');
             try {
-                serializeValue(sb, Array.get(arr, i));
-            } catch (Exception e) {
+                serializeValue(sb, Array.get(arr, i), depth, visited);
+            } catch (Throwable e) {
                 sb.append("\"?\"");
             }
         }
@@ -133,15 +158,15 @@ public final class ParamSerializer {
         sb.append(']');
     }
 
-    private static void serializeCollection(StringBuilder sb, Collection col) {
+    private static void serializeCollection(StringBuilder sb, Collection col, int depth, IdentityHashMap visited) {
         sb.append('[');
         int i = 0;
         java.util.Iterator it = col.iterator();
         while (it.hasNext() && i < 20) {
             if (i > 0) sb.append(',');
             try {
-                serializeValue(sb, it.next());
-            } catch (Exception e) {
+                serializeValue(sb, it.next(), depth, visited);
+            } catch (Throwable e) {
                 sb.append("\"?\"");
             }
             i++;
@@ -152,7 +177,7 @@ public final class ParamSerializer {
         sb.append(']');
     }
 
-    private static void serializeMap(StringBuilder sb, Map map) {
+    private static void serializeMap(StringBuilder sb, Map map, int depth, IdentityHashMap visited) {
         sb.append('{');
         int i = 0;
         java.util.Iterator it = map.entrySet().iterator();
@@ -162,8 +187,8 @@ public final class ParamSerializer {
             try {
                 appendString(sb, String.valueOf(entry.getKey()));
                 sb.append(':');
-                serializeValue(sb, entry.getValue());
-            } catch (Exception e) {
+                serializeValue(sb, entry.getValue(), depth, visited);
+            } catch (Throwable e) {
                 sb.append("\"?\":\"?\"");
             }
             i++;
@@ -196,7 +221,8 @@ public final class ParamSerializer {
     private static String truncate(String s) {
         if (s == null) return "null";
         int max = maxValueLength;
-        if (max < 0 || s.length() <= max) return s;
+        if (max < 0) max = MAX_UNLIMITED_CHARS;
+        if (s.length() <= max) return s;
         return s.substring(0, max) + "...(" + s.length() + " chars)";
     }
 }

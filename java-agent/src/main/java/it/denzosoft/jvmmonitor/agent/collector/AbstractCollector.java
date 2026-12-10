@@ -39,6 +39,8 @@ public abstract class AbstractCollector implements Module, Runnable {
     }
 
     public void run() {
+        /* Agent thread: its own I/O (e.g. /proc reads) must never be recorded */
+        it.denzosoft.jvmmonitor.agent.instrument.BootBridgeInstaller.suppressCurrentThread();
         while (active) {
             try {
                 collect();

@@ -11,6 +11,8 @@ import javax.management.ObjectName;
 import javax.management.openmbean.CompositeData;
 import javax.management.openmbean.TabularData;
 import java.lang.management.ManagementFactory;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 
 /**
@@ -46,17 +48,22 @@ public final class JmxBrowser {
             pb.writeU8(SUBTYPE_MBEAN_LIST);
             pb.writeU64(System.currentTimeMillis());
 
-            /* We don't know the count upfront for size budgeting, so cap at 500. */
-            int cap = Math.min(names.size(), 500);
-            pb.writeU16(cap);
-            int sent = 0;
+            /* Collect the names that fit the byte budget first, then write the count */
+            int budget = MAX_PAYLOAD_BUDGET - 1 - 8 - 2;
+            List<String> fit = new ArrayList<String>();
             for (ObjectName name : names) {
-                if (sent >= cap) break;
-                String s = name.toString();
-                if (s.length() > MAX_STRING_LEN) s = s.substring(0, MAX_STRING_LEN);
-                pb.writeString(s);
-                sent++;
+                if (fit.size() >= 500) break;
+                String s = ProtocolWriter.truncateUtf8(name.toString(), MAX_STRING_LEN);
+                int size = 2 + ProtocolWriter.utf8Length(s);
+                if (size > budget) break;
+                budget -= size;
+                fit.add(s);
             }
+            pb.writeU16(fit.size());
+            for (int i = 0; i < fit.size(); i++) {
+                pb.writeString(fit.get(i));
+            }
+            int sent = fit.size();
             queue.enqueue(pb.buildMessage(MSG_JMX_DATA));
             AgentLogger.debug("JMX: sent " + sent + " MBean names");
         } catch (Exception e) {
@@ -77,10 +84,11 @@ public final class JmxBrowser {
             pb.writeU64(System.currentTimeMillis());
             pb.writeString(mbeanName);
 
-            /* Each entry: (key_string, value_string). Terminated with empty key. */
-            int budget = MAX_PAYLOAD_BUDGET - mbeanName.length() - 32;
+            /* Each entry: (key_string, value_string). Terminated with empty key.
+             * Budget in UTF-8 bytes: header + name + terminator (2 empty strings). */
+            int budget = MAX_PAYLOAD_BUDGET - 1 - 8 - 2 - ProtocolWriter.utf8Length(mbeanName) - 4;
 
-            for (int i = 0; i < attrInfos.length; i++) {
+            for (int i = 0; i < attrInfos.length && budget > 0; i++) {
                 MBeanAttributeInfo ai = attrInfos[i];
                 if (!ai.isReadable()) continue;
 
@@ -91,8 +99,7 @@ public final class JmxBrowser {
                     continue;
                 }
                 if (value == null) {
-                    budget -= appendPair(pb, ai.getName(), "null");
-                    if (budget < 200) break;
+                    budget -= appendPair(pb, ai.getName(), "null", budget);
                     continue;
                 }
 
@@ -102,18 +109,17 @@ public final class JmxBrowser {
                     for (Object keyObj : cd.getCompositeType().keySet()) {
                         String k = keyObj.toString();
                         Object sub = cd.get(k);
-                        budget -= appendPair(pb, ai.getName() + "." + k, formatValue(sub));
-                        if (budget < 200) break;
+                        int w = appendPair(pb, ai.getName() + "." + k, formatValue(sub), budget);
+                        budget -= w;
+                        if (budget <= 0) break;
                     }
                 } else if (value instanceof TabularData) {
-                    budget -= appendPair(pb, ai.getName(), "<TabularData rows=" + ((TabularData) value).size() + ">");
+                    budget -= appendPair(pb, ai.getName(), "<TabularData rows=" + ((TabularData) value).size() + ">", budget);
                 } else if (value.getClass().isArray()) {
-                    budget -= appendPair(pb, ai.getName(), formatArray(value));
+                    budget -= appendPair(pb, ai.getName(), formatArray(value), budget);
                 } else {
-                    budget -= appendPair(pb, ai.getName(), formatValue(value));
+                    budget -= appendPair(pb, ai.getName(), formatValue(value), budget);
                 }
-
-                if (budget < 200) break;
             }
 
             /* Terminator: empty key */
@@ -131,7 +137,8 @@ public final class JmxBrowser {
                 pb.writeU64(System.currentTimeMillis());
                 pb.writeString(mbeanName);
                 pb.writeString("_error");
-                pb.writeString(e.getClass().getSimpleName() + ": " + e.getMessage());
+                pb.writeString(ProtocolWriter.truncateUtf8(
+                        e.getClass().getSimpleName() + ": " + e.getMessage(), 1000));
                 pb.writeString("");
                 pb.writeString("");
                 queue.enqueue(pb.buildMessage(MSG_JMX_DATA));
@@ -139,15 +146,23 @@ public final class JmxBrowser {
         }
     }
 
-    private static int appendPair(ProtocolWriter.PayloadBuilder pb, String key, String value)
+    /**
+     * Append a (key, value) pair if its UTF-8 size fits the remaining budget.
+     * Returns the number of bytes written, or budget + 1 when the pair does not fit:
+     * nothing is written and the caller's remaining budget becomes negative, which
+     * stops the enumeration.
+     */
+    private static int appendPair(ProtocolWriter.PayloadBuilder pb, String key, String value, int budget)
             throws java.io.IOException {
         if (key == null) key = "";
         if (value == null) value = "null";
-        if (key.length() > 200) key = key.substring(0, 200);
-        if (value.length() > MAX_STRING_LEN) value = value.substring(0, MAX_STRING_LEN);
+        key = ProtocolWriter.truncateUtf8(key, 200);
+        value = ProtocolWriter.truncateUtf8(value, MAX_STRING_LEN);
+        int size = 4 + ProtocolWriter.utf8Length(key) + ProtocolWriter.utf8Length(value);
+        if (size > budget) return budget + 1;
         pb.writeString(key);
         pb.writeString(value);
-        return 4 + key.length() + value.length();
+        return size;
     }
 
     private static String formatValue(Object v) {

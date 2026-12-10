@@ -1,34 +1,45 @@
 package it.denzosoft.jvmmonitor.agent.instrument.web;
 
 /**
- * Bridge object stored in System.properties to allow cross-classloader
- * beacon processing. The Servlet code (in webapp classloader) finds this
- * object via System.getProperties().get("jvmmonitor.beacon.queue")
- * and calls processBeacon(String) via reflection.
+ * Cross-classloader entry point for beacon processing.
  *
- * This works because System.properties is a global Hashtable accessible
- * from any classloader.
+ * The injected Servlet code (running in the webapp classloader, which usually cannot
+ * see the agent classes directly) looks this class up through the system class loader
+ * (the loader of the agent jar, both for -javaagent and for dynamic attach) and invokes
+ * the static dispatch(String) method via reflection.
+ *
+ * Earlier versions stored a BeaconBridge instance in System.getProperties(); a non-String
+ * value there breaks Properties.store()/list() in host applications, so the bridge now
+ * keeps its state in a static field instead.
  */
 public class BeaconBridge {
 
-    private static final String PROPERTY_KEY = "jvmmonitor.beacon.queue";
+    private static volatile boolean registered;
 
-    /** Register the bridge in System.properties. */
+    /** Enable beacon dispatching. */
     public static void register() {
-        System.getProperties().put(PROPERTY_KEY, new BeaconBridge());
+        registered = true;
     }
 
-    /** Unregister the bridge. */
+    /** Disable beacon dispatching. */
     public static void unregister() {
-        System.getProperties().remove(PROPERTY_KEY);
+        registered = false;
+    }
+
+    public static boolean isRegistered() {
+        return registered;
     }
 
     /**
      * Called via reflection from the injected Servlet code.
-     * This method is public so it can be found via getMethod().
      * @param json the beacon JSON payload
      */
-    public void processBeacon(String json) {
-        UserActionTracker.processBeacon(json);
+    public static void dispatch(String json) {
+        if (!registered) return;
+        try {
+            UserActionTracker.processBeacon(json);
+        } catch (Throwable t) {
+            /* never propagate into the host application */
+        }
     }
 }

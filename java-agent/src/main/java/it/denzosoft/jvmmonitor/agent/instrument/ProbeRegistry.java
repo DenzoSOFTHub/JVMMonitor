@@ -50,6 +50,12 @@ public final class ProbeRegistry {
                 "java.net.HttpURLConnection", "getResponseCode", TYPE_HTTP_REQUEST, "getURL().toString()"));
         ALL_PROBES.add(new ProbeDefinition("http",
                 "java.net.HttpURLConnection", "getInputStream", TYPE_HTTP_REQUEST, "getURL().toString()"));
+        /* JDK implementation (bootstrap class, instrumented through the bootstrap bridge):
+         * java.net.HttpURLConnection does not declare getInputStream and JDK subclasses are
+         * not matched through the type hierarchy. HTTPS delegates to a subclass of it. */
+        ALL_PROBES.add(new ProbeDefinition("http",
+                "sun.net.www.protocol.http.HttpURLConnection", "getInputStream", TYPE_HTTP_REQUEST,
+                "getURL().toString()"));
 
         /* ── Messaging ─────────────────────────── */
         ALL_PROBES.add(new ProbeDefinition("messaging",
@@ -214,6 +220,17 @@ public final class ProbeRegistry {
 
     private ProbeRegistry() {}
 
+    /** Probes whose targets include bootstrap (JDK) classes, instrumented through BootBridge. */
+    private static final String[] BOOTSTRAP_PROBES = {"disk_io", "socket_io", "http", "scheduling"};
+
+    /** True if one of the active probes targets JDK classes (needs the bootstrap bridge). */
+    public static boolean needsBootstrapBridge(Set activeProbes) {
+        for (int i = 0; i < BOOTSTRAP_PROBES.length; i++) {
+            if (activeProbes.contains(BOOTSTRAP_PROBES[i])) return true;
+        }
+        return false;
+    }
+
     /**
      * Get probe definitions matching the given active probe names.
      * @param activeProbes set of probe names (e.g., "jdbc", "http", "socket_io")
@@ -240,6 +257,37 @@ public final class ProbeRegistry {
             ProbeDefinition pd = (ProbeDefinition) ALL_PROBES.get(i);
             if (activeProbes.contains(pd.probeName)) {
                 result.add(pd.getInternalClassName());
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Get the names of all methods targeted by the given active probes.
+     * Used as a cheap pre-filter before resolving class hierarchies.
+     */
+    public static Set getTargetMethodNames(Set activeProbes) {
+        Set result = new HashSet();
+        for (int i = 0; i < ALL_PROBES.size(); i++) {
+            ProbeDefinition pd = (ProbeDefinition) ALL_PROBES.get(i);
+            if (activeProbes.contains(pd.probeName) && pd.methodName != null) {
+                result.add(pd.methodName);
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Get probe definitions whose target class is one of the given classes, in registry order.
+     * @param internalClassNames slash-separated class names (the class itself and/or its supertypes)
+     */
+    public static List getProbesForClasses(Set internalClassNames, Set activeProbes) {
+        List result = new ArrayList();
+        for (int i = 0; i < ALL_PROBES.size(); i++) {
+            ProbeDefinition pd = (ProbeDefinition) ALL_PROBES.get(i);
+            if (activeProbes.contains(pd.probeName)
+                    && internalClassNames.contains(pd.getInternalClassName())) {
+                result.add(pd);
             }
         }
         return result;

@@ -113,11 +113,11 @@ static void collect_gc_detail(gc_detail_t *gd, JNIEnv *env) {
 static void *poll_fn(void *arg) {
     gc_detail_t *gd = (gc_detail_t *)arg;
     JNIEnv *env;
-    if ((*gd->agent->jvm)->AttachCurrentThread(gd->agent->jvm, (void **)&env, NULL) != JNI_OK)
+    if (agent_attach_thread("JVMMonitor-GcDetail", &env) != 0)
         return NULL;
     while (jvmmon_atomic_load(&gd->running)) {
         collect_gc_detail(gd, env);
-        jvmmon_sleep_ms(gd->interval_ms);
+        jvmmon_sleep_while(&gd->running, gd->interval_ms);
     }
     (*gd->agent->jvm)->DetachCurrentThread(gd->agent->jvm);
     return NULL;

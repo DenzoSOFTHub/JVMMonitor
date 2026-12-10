@@ -145,7 +145,7 @@ static void *os_poll_thread_fn(void *arg) {
 
     while (jvmmon_atomic_load(&om->running)) {
         collect_and_send(om);
-        jvmmon_sleep_ms(om->interval_ms);
+        jvmmon_sleep_while(&om->running, om->interval_ms);
     }
     return NULL;
 }

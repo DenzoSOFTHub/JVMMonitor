@@ -6,7 +6,7 @@
 
     <groupId>it.denzosoft.jvmmonitor</groupId>
     <artifactId>jvmmonitor-java-agent</artifactId>
-    <version>1.1.0</version>
+    <version>1.3.0</version>
     <packaging>jar</packaging>
 
     <name>JVMMonitor Java Agent</name>
@@ -30,11 +30,22 @@
         <profile>
             <id>java8plus</id>
             <activation>
-                <jdk>[1.8,)</jdk>
+                <jdk>[1.8,12)</jdk>
             </activation>
             <properties>
                 <maven.compiler.source>1.6</maven.compiler.source>
                 <maven.compiler.target>1.6</maven.compiler.target>
+            </properties>
+        </profile>
+        <!-- JDK 12+ javac no longer accepts -source/-target 6: emit Java 8 bytecode -->
+        <profile>
+            <id>java12plus</id>
+            <activation>
+                <jdk>[12,)</jdk>
+            </activation>
+            <properties>
+                <maven.compiler.source>1.8</maven.compiler.source>
+                <maven.compiler.target>1.8</maven.compiler.target>
             </properties>
         </profile>
     </profiles>

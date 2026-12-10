@@ -38,8 +38,22 @@ static void invoke_diagnostic_command(string_table_tracker_t *st, JNIEnv *env,
     if (invoke == NULL) goto done;
 
     jstring opName = (*env)->NewStringUTF(env, command);
+
+    /* DiagnosticCommand operations take a String[] of arguments:
+     * params = new Object[]{ new String[0] }, signature = {"[Ljava.lang.String;"} */
+    jclass strClass = (*env)->FindClass(env, "java/lang/String");
+    jclass objClass = (*env)->FindClass(env, "java/lang/Object");
+    if (strClass == NULL || objClass == NULL || opName == NULL) goto done;
+    jobjectArray innerArr = (*env)->NewObjectArray(env, 0, strClass, NULL);
+    jobjectArray params = (*env)->NewObjectArray(env, 1, objClass, NULL);
+    jobjectArray sig = (*env)->NewObjectArray(env, 1, strClass, NULL);
+    jstring sigType = (*env)->NewStringUTF(env, "[Ljava.lang.String;");
+    if (innerArr == NULL || params == NULL || sig == NULL || sigType == NULL) goto done;
+    (*env)->SetObjectArrayElement(env, params, 0, innerArr);
+    (*env)->SetObjectArrayElement(env, sig, 0, sigType);
+
     jobject result = (*env)->CallObjectMethod(env, server, invoke,
-            diagON, opName, NULL, NULL);
+            diagON, opName, params, sig);
 
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
@@ -92,16 +106,16 @@ static void try_jfr_stream(string_table_tracker_t *st, JNIEnv *env) {
 static void *poll_fn(void *arg) {
     string_table_tracker_t *st = (string_table_tracker_t *)arg;
     JNIEnv *env;
-    if ((*st->agent->jvm)->AttachCurrentThread(st->agent->jvm, (void **)&env, NULL) != JNI_OK)
+    if (agent_attach_thread("JVMMonitor-Strings", &env) != 0)
         return NULL;
 
     /* One-time JFR availability check */
     try_jfr_stream(st, env);
 
     while (jvmmon_atomic_load(&st->running)) {
-        /* String table stats via "stringTableStatistics" diagnostic command */
-        invoke_diagnostic_command(st, env, "stringTableStatistics", JVMMON_MSG_STRING_TABLE);
-        jvmmon_sleep_ms(st->interval_ms);
+        /* String table stats via VM.stringtable (DiagnosticCommand op "vmStringtable") */
+        invoke_diagnostic_command(st, env, "vmStringtable", JVMMON_MSG_STRING_TABLE);
+        jvmmon_sleep_while(&st->running, st->interval_ms);
     }
 
     (*st->agent->jvm)->DetachCurrentThread(st->agent->jvm);

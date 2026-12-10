@@ -507,8 +507,330 @@ TEST(test_protocol_alarm_roundtrip) {
 }
 
 /* ================================================================
+ * Platform thread / socket lifecycle tests
+ * ================================================================ */
+
+static volatile int32_t g_test_thread_ran = 0;
+
+static void *test_thread_fn(void *arg) {
+    (void)arg;
+    jvmmon_atomic_store(&g_test_thread_ran, 1);
+    return NULL;
+}
+
+TEST(test_platform_thread_join_idempotent) {
+    jvmmon_thread_t never_started;
+    jvmmon_thread_t t;
+    memset(&never_started, 0, sizeof(never_started));
+    memset(&t, 0, sizeof(t));
+    /* Joining a zeroed (never started) thread must be a no-op, not a crash */
+    jvmmon_thread_join(&never_started);
+    jvmmon_atomic_store(&g_test_thread_ran, 0);
+    ASSERT_EQ(jvmmon_thread_create(&t, test_thread_fn, NULL), 0);
+    jvmmon_thread_join(&t);
+    ASSERT_EQ(jvmmon_atomic_load(&g_test_thread_ran), 1);
+    /* Second join must be a no-op */
+    jvmmon_thread_join(&t);
+    ASSERT_EQ(t.started, 0);
+}
+
+static void *test_self_join_fn(void *arg) {
+    jvmmon_thread_t *self = (jvmmon_thread_t *)arg;
+    /* Wait until the creator has published the handle */
+    while (!self->started) jvmmon_sleep_ms(1);
+    if (jvmmon_thread_is_current(self)) {
+        jvmmon_thread_join(self);   /* must not deadlock */
+        jvmmon_atomic_store(&g_test_thread_ran, 2);
+    }
+    return NULL;
+}
+
+TEST(test_platform_thread_self_join_skipped) {
+    static jvmmon_thread_t t;
+    int waited = 0;
+    memset(&t, 0, sizeof(t));
+    jvmmon_atomic_store(&g_test_thread_ran, 0);
+    ASSERT(!jvmmon_thread_is_current(&t));
+    ASSERT_EQ(jvmmon_thread_create(&t, test_self_join_fn, &t), 0);
+    while (jvmmon_atomic_load(&g_test_thread_ran) != 2 && waited < 2000) {
+        jvmmon_sleep_ms(5);
+        waited += 5;
+    }
+    ASSERT_EQ(jvmmon_atomic_load(&g_test_thread_ran), 2);
+    ASSERT(!jvmmon_thread_is_current(&t));
+}
+
+TEST(test_platform_socket_wait_readable_timeout) {
+    jvmmon_socket_t s = jvmmon_socket_listen("127.0.0.1", 0, 1);
+    ASSERT(s != JVMMON_INVALID_SOCKET);
+    uint64_t t0 = jvmmon_time_millis();
+    ASSERT_EQ(jvmmon_socket_wait_readable(s, 50), 0);
+    ASSERT(jvmmon_time_millis() - t0 >= 40);
+    jvmmon_socket_close(s);
+}
+
+static jvmmon_socket_t g_test_listen_sock = JVMMON_INVALID_SOCKET;
+static volatile int32_t g_test_accept_returned = 0;
+
+static void *test_accept_fn(void *arg) {
+    (void)arg;
+    jvmmon_socket_t c = jvmmon_socket_accept(g_test_listen_sock);
+    if (c != JVMMON_INVALID_SOCKET) jvmmon_socket_close(c);
+    jvmmon_atomic_store(&g_test_accept_returned, 1);
+    return NULL;
+}
+
+TEST(test_platform_socket_shutdown_wakes_accept) {
+    jvmmon_thread_t t;
+    int waited = 0;
+    memset(&t, 0, sizeof(t));
+    g_test_listen_sock = jvmmon_socket_listen("127.0.0.1", 0, 1);
+    ASSERT(g_test_listen_sock != JVMMON_INVALID_SOCKET);
+    jvmmon_atomic_store(&g_test_accept_returned, 0);
+    ASSERT_EQ(jvmmon_thread_create(&t, test_accept_fn, NULL), 0);
+    jvmmon_sleep_ms(50);    /* let the thread block in accept() */
+    jvmmon_socket_shutdown(g_test_listen_sock);
+    while (!jvmmon_atomic_load(&g_test_accept_returned) && waited < 2000) {
+        jvmmon_sleep_ms(5);
+        waited += 5;
+    }
+    ASSERT_EQ(jvmmon_atomic_load(&g_test_accept_returned), 1);
+    jvmmon_thread_join(&t);
+    jvmmon_socket_close(g_test_listen_sock);
+    g_test_listen_sock = JVMMON_INVALID_SOCKET;
+}
+
+/* ================================================================
  * Main
  * ================================================================ */
+
+/* ================================================================
+ * Method info cache tests (jvmmon/method_cache.h, header-only)
+ * ================================================================ */
+
+#include "jvmmon/method_cache.h"
+
+TEST(test_mcache_insert_lookup) {
+    method_cache_t mc;
+    mc_entry_t *e;
+    ASSERT_EQ(mc_init(&mc), 0);
+    ASSERT(mc_lookup(&mc, 0x1000) == NULL);
+    e = mc_insert(&mc, 0x1000);
+    ASSERT(e != NULL);
+    ASSERT_EQ(mc_set_names(e, "com.example.Foo", "bar"), 0);
+    ASSERT(mc_lookup(&mc, 0x1000) == e);
+    ASSERT_STR_EQ(mc_class_name(e), "com.example.Foo");
+    ASSERT_STR_EQ(mc_method_name(e), "bar");
+    ASSERT(mc_insert(&mc, 0x1000) == e);      /* no duplicate */
+    ASSERT(mc_insert(&mc, 0) == NULL);        /* 0 is the empty marker */
+    mc_destroy(&mc);
+    ASSERT(mc.slots == NULL);
+}
+
+TEST(test_mcache_bounded_eviction) {
+    method_cache_t mc;
+    uint64_t id;
+    uint32_t i, found = 0;
+    ASSERT_EQ(mc_init(&mc), 0);
+    /* 4x the capacity: the table never grows, every id stays findable right after insert */
+    for (id = 1; id <= MCACHE_SLOTS * 4; id++) {
+        mc_entry_t *e = mc_insert(&mc, id * 16);
+        ASSERT(e != NULL);
+        ASSERT_EQ(mc_set_names(e, "C", "m"), 0);
+        ASSERT(mc_lookup(&mc, id * 16) == e);
+    }
+    ASSERT(mc.count <= MCACHE_SLOTS);
+    ASSERT(mc.evictions > 0);
+    for (i = 0; i < MCACHE_SLOTS; i++) if (mc.slots[i].id != 0) found++;
+    ASSERT_EQ(found, mc.count);
+    mc_destroy(&mc);
+}
+
+TEST(test_mcache_generation_reset) {
+    method_cache_t mc;
+    mc_entry_t *e;
+    ASSERT_EQ(mc_init(&mc), 0);
+    e = mc_insert(&mc, 0x2000);
+    ASSERT(e->sent_gen != mc.gen);            /* never sent */
+    e->sent_gen = mc.gen;                     /* METHOD_INFO sent on this connection */
+    ASSERT(e->sent_gen == mc.gen);
+    mc_new_connection(&mc);                   /* new collector: must be re-sent */
+    ASSERT(e->sent_gen != mc.gen);
+    mc.gen = 0xFFFFFFFFu;                     /* wrap-around clears marks */
+    e->sent_gen = mc.gen;
+    mc_new_connection(&mc);
+    ASSERT_EQ(mc.gen, 1);
+    ASSERT_EQ(e->sent_gen, 0);
+    mc_destroy(&mc);
+}
+
+TEST(test_mcache_line_for_bci) {
+    /* Unsorted on purpose: mc_sort_lines orders by BCI */
+    mc_line_t lines[4] = { {10, 22}, {0, 20}, {25, 30}, {4, 21} };
+    mc_sort_lines(lines, 4);
+    ASSERT_EQ(lines[0].start_bci, 0);
+    ASSERT_EQ(lines[3].start_bci, 25);
+    ASSERT_EQ(mc_line_for_bci(lines, 4, 0), 20);
+    ASSERT_EQ(mc_line_for_bci(lines, 4, 3), 20);
+    ASSERT_EQ(mc_line_for_bci(lines, 4, 4), 21);
+    ASSERT_EQ(mc_line_for_bci(lines, 4, 24), 22);
+    ASSERT_EQ(mc_line_for_bci(lines, 4, 1000), 30);
+    ASSERT_EQ(mc_line_for_bci(lines, 4, -3), -3);   /* native frame kept */
+    ASSERT_EQ(mc_line_for_bci(NULL, -1, 7), -1);    /* no line table */
+    ASSERT_EQ(mc_line_for_bci(lines + 3, 1, 5), -1); /* before first row */
+}
+
+TEST(test_mcache_sig_to_java_name) {
+    char buf[64];
+    mc_sig_to_java_name("Lcom/example/Foo;", buf, sizeof(buf));
+    ASSERT_STR_EQ(buf, "com.example.Foo");
+    mc_sig_to_java_name("Ljava/util/Map$Entry;", buf, sizeof(buf));
+    ASSERT_STR_EQ(buf, "java.util.Map$Entry");
+    mc_sig_to_java_name("[Ljava/lang/String;", buf, sizeof(buf));
+    ASSERT_STR_EQ(buf, "[Ljava.lang.String;");
+    mc_sig_to_java_name("Lcom/example/VeryLongName;", buf, 8);
+    ASSERT_STR_EQ(buf, "com.exa");
+    mc_sig_to_java_name(NULL, buf, sizeof(buf));
+    ASSERT_STR_EQ(buf, "");
+}
+
+TEST(test_mcache_method_info_encoding) {
+    method_cache_t mc;
+    mc_entry_t *e;
+    uint8_t buf[64];
+    int off;
+    ASSERT_EQ(mc_init(&mc), 0);
+    e = mc_insert(&mc, 0x7f00deadbeefULL);
+    mc_set_names(e, "a.B", "run");
+    off = mc_append_method_info(buf, 0, sizeof(buf), e);
+    ASSERT_EQ(off, 8 + 2 + 3 + 2 + 3);
+    /* Wire format read by AgentConnection.processMethodInfo */
+    ASSERT_EQ(protocol_decode_u64(buf), 0x7f00deadbeefULL);
+    ASSERT_EQ(protocol_decode_u16(buf + 8), 3);
+    ASSERT(memcmp(buf + 10, "a.B", 3) == 0);
+    ASSERT_EQ(protocol_decode_u16(buf + 13), 3);
+    ASSERT(memcmp(buf + 15, "run", 3) == 0);
+    /* Does not fit: nothing written */
+    ASSERT_EQ(mc_append_method_info(buf, off, off + 10, e), -1);
+    mc_destroy(&mc);
+}
+
+TEST(test_mcache_exception_frames_offset) {
+    uint8_t p[256];
+    int off = 0, expect;
+    off += protocol_encode_u64(p + off, 1);
+    off += protocol_encode_i32(p + off, 1);
+    off += protocol_encode_i32(p + off, 2);
+    off += protocol_encode_i32(p + off, 3);
+    off += protocol_encode_string(p + off, "Ljava/lang/X;", 13);
+    off += protocol_encode_string(p + off, "msg", 3);
+    off += protocol_encode_string(p + off, "", 0);
+    off += protocol_encode_string(p + off, "", 0);
+    off += protocol_encode_string(p + off, "LFoo;", 5);
+    off += protocol_encode_string(p + off, "bar", 3);
+    off += protocol_encode_i64(p + off, 7);
+    off += protocol_encode_u8(p + off, 1);
+    off += protocol_encode_string(p + off, "LCatch;", 7);
+    off += protocol_encode_string(p + off, "handle", 6);
+    expect = off;
+    off += protocol_encode_u16(p + off, 1);
+    off += protocol_encode_u64(p + off, 0x1234);
+    off += protocol_encode_i32(p + off, 5);
+    ASSERT_EQ(mc_exception_frames_offset(p, off), expect);
+    ASSERT_EQ(mc_exception_frames_offset(p, expect - 1), -1);   /* truncated */
+    /* Not caught: no catch strings */
+    p[expect - 2 - 7 - 2 - 6 - 1] = 0;
+    ASSERT_EQ(mc_exception_frames_offset(p, off), expect - 2 - 7 - 2 - 6);
+}
+
+/* ================================================================
+ * Module registry: base level and auto-disable timers
+ * (module_registry.c compiled in, agent_send_message stubbed)
+ * ================================================================ */
+
+#include "../src/module_registry.c"
+
+static int stub_msgs = 0;
+int agent_send_message(uint8_t msg_type, const uint8_t *payload, uint32_t payload_len) {
+    (void)msg_type; (void)payload; (void)payload_len;
+    stub_msgs++;
+    return 0;
+}
+
+static int fake_level = 0, fake_activations = 0, fake_deactivations = 0;
+static int fake_activate(int level, const char *target, void *ctx) {
+    (void)target; (void)ctx;
+    fake_level = level;
+    fake_activations++;
+    return 0;
+}
+static int fake_deactivate(int level, void *ctx) {
+    (void)level; (void)ctx;
+    fake_level = 0;
+    fake_deactivations++;
+    return 0;
+}
+
+static jvmmon_agent_t fake_agent;
+
+static module_registry_t *fake_registry(void) {
+    module_registry_t *mr;
+    memset(&fake_agent, 0, sizeof(fake_agent));
+    fake_agent.running = 1;
+    mr = module_registry_create(&fake_agent);
+    fake_level = fake_activations = fake_deactivations = 0;
+    module_registry_register(mr, "os", 3, fake_activate, fake_deactivate, NULL, NULL, NULL);
+    return mr;
+}
+
+TEST(test_registry_base_level_timed_enable_is_permanent) {
+    module_registry_t *mr = fake_registry();
+    jvmmon_module_t *m;
+    ASSERT_EQ(module_registry_enable_base(mr, "os", 1), 0);
+    m = module_registry_find(mr, "os");
+    ASSERT_EQ(m->base_level, 1);
+    ASSERT_EQ(m->current_level, 1);
+    ASSERT_EQ(fake_activations, 1);
+    /* GUI "Enable" (level 1, 300 s) on an auto-activated module: no timer */
+    ASSERT_EQ(module_registry_enable(mr, "os", 1, NULL, 300), 0);
+    ASSERT_EQ(m->auto_disable_at, 0);
+    ASSERT_EQ(fake_activations, 1);      /* not activated twice */
+    module_registry_check_timers(mr);
+    ASSERT_EQ(m->current_level, 1);
+    module_registry_destroy(mr);
+}
+
+TEST(test_registry_timer_reverts_to_base_level) {
+    module_registry_t *mr = fake_registry();
+    jvmmon_module_t *m;
+    module_registry_enable_base(mr, "os", 1);
+    m = module_registry_find(mr, "os");
+    ASSERT_EQ(module_registry_enable(mr, "os", 2, NULL, 300), 0);
+    ASSERT_EQ(m->current_level, 2);
+    ASSERT(m->auto_disable_at > 0);
+    m->auto_disable_at = 1;              /* expired */
+    stub_msgs = 0;
+    module_registry_check_timers(mr);
+    ASSERT_EQ(m->current_level, 1);      /* back to base, not off */
+    ASSERT_EQ(fake_level, 1);
+    ASSERT_EQ(m->auto_disable_at, 0);
+    ASSERT_EQ(stub_msgs, 1);             /* MODULE_EVENT 2 -> 1 */
+    module_registry_destroy(mr);
+}
+
+TEST(test_registry_timer_disables_on_demand_module) {
+    module_registry_t *mr = fake_registry();
+    jvmmon_module_t *m = module_registry_find(mr, "os");
+    ASSERT_EQ(m->base_level, 0);
+    ASSERT_EQ(module_registry_enable(mr, "os", 1, NULL, 300), 0);
+    ASSERT(m->auto_disable_at > 0);
+    m->auto_disable_at = 1;
+    module_registry_check_timers(mr);
+    ASSERT_EQ(m->current_level, 0);
+    ASSERT_EQ(fake_level, 0);
+    ASSERT_EQ(fake_deactivations, 1);
+    module_registry_destroy(mr);
+}
 
 int main(void) {
     jvmmon_socket_init();
@@ -551,11 +873,29 @@ int main(void) {
     RUN_TEST(test_platform_getpid);
     RUN_TEST(test_platform_gethostname);
     RUN_TEST(test_platform_sleep);
+    RUN_TEST(test_platform_thread_join_idempotent);
+    RUN_TEST(test_platform_thread_self_join_skipped);
+    RUN_TEST(test_platform_socket_wait_readable_timeout);
+    RUN_TEST(test_platform_socket_shutdown_wakes_accept);
 
     printf("\n=== Protocol Roundtrip Tests ===\n");
     RUN_TEST(test_protocol_gc_event_roundtrip);
     RUN_TEST(test_protocol_memory_snapshot_roundtrip);
     RUN_TEST(test_protocol_alarm_roundtrip);
+
+    printf("\n=== Method Cache Tests ===\n");
+    RUN_TEST(test_mcache_insert_lookup);
+    RUN_TEST(test_mcache_bounded_eviction);
+    RUN_TEST(test_mcache_generation_reset);
+    RUN_TEST(test_mcache_line_for_bci);
+    RUN_TEST(test_mcache_sig_to_java_name);
+    RUN_TEST(test_mcache_method_info_encoding);
+    RUN_TEST(test_mcache_exception_frames_offset);
+
+    printf("\n=== Module Registry Tests ===\n");
+    RUN_TEST(test_registry_base_level_timed_enable_is_permanent);
+    RUN_TEST(test_registry_timer_reverts_to_base_level);
+    RUN_TEST(test_registry_timer_disables_on_demand_module);
 
     jvmmon_socket_cleanup();
 

@@ -63,7 +63,15 @@ static void collect_and_send(finalizer_tracker_t *ft, JNIEnv *env) {
             jint i;
             for (i = 0; i < count && off < JVMMON_MAX_PAYLOAD - 100; i++) {
                 jobject bean = (*env)->CallObjectMethod(env, beanList, get, i);
-                if (bean == NULL) continue;
+                if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); bean = NULL; }
+                if (bean == NULL) {
+                    /* Keep entry count consistent with the encoded count */
+                    off += protocol_encode_string(payload + off, "", 0);
+                    off += protocol_encode_i64(payload + off, 0);
+                    off += protocol_encode_i64(payload + off, 0);
+                    off += protocol_encode_i64(payload + off, 0);
+                    continue;
+                }
 
                 jclass beanClass = (*env)->GetObjectClass(env, bean);
                 jmethodID getName = (*env)->GetMethodID(env, beanClass, "getName", "()Ljava/lang/String;");
@@ -76,13 +84,21 @@ static void collect_and_send(finalizer_tracker_t *ft, JNIEnv *env) {
                 jlong memUsed = (*env)->CallLongMethod(env, bean, getUsed);
                 jlong totalCap = (*env)->CallLongMethod(env, bean, getCap);
 
-                if (nameStr != NULL) {
-                    const char *name = (*env)->GetStringUTFChars(env, nameStr, NULL);
+                if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+                {
+                    /* Always encode a name (empty if unavailable) so the entry layout stays fixed */
+                    const char *name = (nameStr != NULL)
+                        ? (*env)->GetStringUTFChars(env, nameStr, NULL) : NULL;
                     if (name != NULL) {
-                        off += protocol_encode_string(payload + off, name, (uint16_t)strlen(name));
+                        size_t nlen = strlen(name);
+                        if (nlen > 255) nlen = 255;
+                        off += protocol_encode_string(payload + off, name, (uint16_t)nlen);
                         (*env)->ReleaseStringUTFChars(env, nameStr, name);
+                    } else {
+                        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+                        off += protocol_encode_string(payload + off, "", 0);
                     }
-                    (*env)->DeleteLocalRef(env, nameStr);
+                    if (nameStr != NULL) (*env)->DeleteLocalRef(env, nameStr);
                 }
                 off += protocol_encode_i64(payload + off, (int64_t)bufCount);
                 off += protocol_encode_i64(payload + off, (int64_t)memUsed);
@@ -182,13 +198,13 @@ static void *poll_thread_fn(void *arg) {
     finalizer_tracker_t *ft = (finalizer_tracker_t *)arg;
     JNIEnv *env;
 
-    if ((*ft->agent->jvm)->AttachCurrentThread(ft->agent->jvm, (void **)&env, NULL) != JNI_OK) {
+    if (agent_attach_thread("JVMMonitor-Buffers", &env) != 0) {
         return NULL;
     }
 
     while (jvmmon_atomic_load(&ft->running)) {
         collect_and_send(ft, env);
-        jvmmon_sleep_ms(ft->interval_ms);
+        jvmmon_sleep_while(&ft->running, ft->interval_ms);
     }
 
     (*ft->agent->jvm)->DetachCurrentThread(ft->agent->jvm);

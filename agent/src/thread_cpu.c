@@ -5,6 +5,7 @@
 #include "jvmmon/thread_cpu.h"
 #include "jvmmon/log.h"
 #include "jvmmon/protocol.h"
+#include "jvmmon/thread_monitor.h"
 #include <string.h>
 
 #define MAX_TRACKED_THREADS 256
@@ -26,7 +27,7 @@ static int64_t find_prev_cpu(jlong tid) {
     return 0;
 }
 
-static void collect_thread_cpu(thread_cpu_t *tc) {
+static void collect_thread_cpu(thread_cpu_t *tc, JNIEnv *env) {
     jvmtiEnv *jvmti = tc->agent->jvmti;
     jthread *threads = NULL;
     jint count = 0;
@@ -54,7 +55,7 @@ static void collect_thread_cpu(thread_cpu_t *tc) {
         (*jvmti)->GetThreadCpuTime(jvmti, threads[i], &cpu_ns);
         (*jvmti)->GetThreadInfo(jvmti, threads[i], &tinfo);
 
-        jlong tid = (jlong)(intptr_t)threads[i];
+        jlong tid = thread_monitor_java_thread_id(env, threads[i]);
         int64_t prev_cpu = find_prev_cpu(tid);
         int64_t delta_ns = cpu_ns - prev_cpu;
         if (delta_ns < 0) delta_ns = 0;
@@ -88,10 +89,25 @@ static void collect_thread_cpu(thread_cpu_t *tc) {
 
 static void *poll_fn(void *arg) {
     thread_cpu_t *tc = (thread_cpu_t *)arg;
-    while (jvmmon_atomic_load(&tc->running)) {
-        collect_thread_cpu(tc);
-        jvmmon_sleep_ms(tc->interval_ms);
+    JNIEnv *env;
+
+    /* Live-phase JVMTI calls require an attached thread */
+    if (agent_attach_thread("JVMMonitor-ThreadCpu", &env) != 0) {
+        LOG_ERROR("Thread CPU tracker: failed to attach to JVM");
+        return NULL;
     }
+    while (jvmmon_atomic_load(&tc->running)) {
+        /* Release jthread / GetThreadInfo local refs every iteration */
+        if ((*env)->PushLocalFrame(env, 64) == 0) {
+            collect_thread_cpu(tc, env);
+            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+            (*env)->PopLocalFrame(env, NULL);
+        } else if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+        jvmmon_sleep_while(&tc->running, tc->interval_ms);
+    }
+    (*tc->agent->jvm)->DetachCurrentThread(tc->agent->jvm);
     return NULL;
 }
 

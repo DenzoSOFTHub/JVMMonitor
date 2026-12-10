@@ -58,6 +58,7 @@ public class DebuggerPanel extends JPanel {
         enableBtn = new JButton("Enable Debugger");
         enableBtn.setBackground(new Color(50, 160, 50));
         enableBtn.setForeground(Color.WHITE);
+        ColoredButtons.style(enableBtn);
         enableBtn.addActionListener(new ActionListener() {
             public void actionPerformed(ActionEvent e) { toggleDebugger(); }
         });

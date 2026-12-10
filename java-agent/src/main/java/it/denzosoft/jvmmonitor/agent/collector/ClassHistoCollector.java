@@ -34,6 +34,7 @@ public class ClassHistoCollector implements Module {
         /* Run once in a background thread */
         Thread t = new Thread(new Runnable() {
             public void run() {
+                it.denzosoft.jvmmonitor.agent.instrument.BootBridgeInstaller.suppressCurrentThread();
                 collectHistogram();
                 active = false;
             }
@@ -89,8 +90,18 @@ public class ClassHistoCollector implements Module {
             }
         });
 
-        /* Send top 100 entries */
-        int count = Math.min(sorted.size(), 100);
+        /* Send top 100 entries, as many as fit the payload byte budget */
+        int max = Math.min(sorted.size(), 100);
+        int budget = ProtocolWriter.MAX_PAYLOAD - 8 - 8 - 2;
+        int count = 0;
+        String[] names = new String[max];
+        for (int i = 0; i < max; i++) {
+            names[i] = ProtocolWriter.truncateUtf8(sorted.get(i).getKey(), 1024);
+            int size = 2 + ProtocolWriter.utf8Length(names[i]) + 4 + 8;
+            if (size > budget) break;
+            budget -= size;
+            count++;
+        }
         try {
             ProtocolWriter.PayloadBuilder pb = ProtocolWriter.payload();
             pb.writeU64(System.currentTimeMillis());
@@ -98,7 +109,7 @@ public class ClassHistoCollector implements Module {
             pb.writeU16(count);
             for (int i = 0; i < count; i++) {
                 Map.Entry<String, long[]> entry = sorted.get(i);
-                pb.writeString(entry.getKey());
+                pb.writeString(names[i]);
                 pb.writeI32((int) entry.getValue()[0]); /* instance count */
                 pb.writeI64(entry.getValue()[1]);        /* total size */
             }

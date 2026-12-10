@@ -45,7 +45,7 @@ public class MainFrame extends JFrame {
     private final JButton disconnectBtn;
 
     public MainFrame() {
-        super("JVMMonitor v1.1.0");
+        super(it.denzosoft.jvmmonitor.Version.DISPLAY);
         collector = new JVMMonitorCollector();
 
         setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
@@ -99,6 +99,7 @@ public class MainFrame extends JFrame {
         demoBtn.setToolTipText("Launch an in-process demo agent and connect to it");
         demoBtn.setBackground(new Color(70, 150, 90));
         demoBtn.setForeground(Color.WHITE);
+        ColoredButtons.style(demoBtn);
         demoBtn.addActionListener(new ActionListener() {
             public void actionPerformed(ActionEvent e) {
                 launchDemoAgent();

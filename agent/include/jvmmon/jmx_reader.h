@@ -41,6 +41,10 @@ void jmx_reader_destroy(jmx_reader_t *jr);
 /* Send full MBean list to client */
 void jmx_reader_send_mbean_list(jmx_reader_t *jr);
 
+/* Send the attributes of one MBean (JMX browser, DIAG_CMD_JMX_GET_ATTRS).
+ * Must run on an attached thread; uses its own JNI local frame. */
+void jmx_reader_send_mbean_attrs(jmx_reader_t *jr, const char *mbean_name);
+
 /* Send platform MBeans summary (OS, Runtime, Memory pools, GC, Compilation) */
 void jmx_reader_send_platform_info(jmx_reader_t *jr);
 

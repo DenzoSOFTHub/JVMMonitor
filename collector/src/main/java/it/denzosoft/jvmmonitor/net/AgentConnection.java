@@ -49,6 +49,17 @@ public class AgentConnection {
                 }
             });
 
+    /* Thread event type sent by the native agent when a thread terminates (thread_monitor.h) */
+    private static final int THREAD_EVENT_END = 2;
+
+    /* Size of a basic per-socket entry in MSG_NETWORK */
+    private static final int SOCKET_BASIC_SIZE = 21;
+
+    /* Previous per-thread cumulative CPU time (ms), used to derive per-thread CPU %.
+     * Only accessed from the reader thread. */
+    private Map<Long, Long> prevThreadCpuMs = new java.util.HashMap<Long, Long>();
+    private long lastCpuUsageTimestamp;
+
     public AgentConnection(String host, int port, EventStore store) {
         this.host = host;
         this.port = port;
@@ -96,6 +107,21 @@ public class AgentConnection {
     public String getAgentHostname() { return agentHostname; }
     public Map<Long, String[]> getMethodNameCache() { return methodNameCache; }
     public String getJvmInfo() { return jvmInfo; }
+
+    /** True when the peer is the pure Java agent (its handshake JVM info ends with "(Java Agent)"). */
+    public boolean isJavaAgent() {
+        return jvmInfo != null && jvmInfo.indexOf("(Java Agent)") >= 0;
+    }
+
+    /**
+     * Turn CPU sampling on or off. The native agent samples continuously (SIGPROF/AsyncGetCallTrace),
+     * so nothing is sent to it; the Java agent needs its on-demand "cpu_sampler" module.
+     */
+    public void setCpuSampling(boolean on) throws IOException {
+        if (isJavaAgent()) {
+            enableModule("cpu_sampler", on ? 1 : 0, null, 0);
+        }
+    }
     public java.util.List getModuleStatuses() {
         synchronized (moduleStatusMap) {
             return new java.util.ArrayList(moduleStatusMap.values());
@@ -132,7 +158,13 @@ public class AgentConnection {
 
             while (running && connected) {
                 EventMessage msg = decoder.readMessage();
-                processMessage(msg);
+                try {
+                    processMessage(msg);
+                } catch (RuntimeException e) {
+                    /* A malformed message or a failing listener must not kill the reader */
+                    System.err.println("[JVMMonitor] Error processing " + msg.getType()
+                            + " message: " + e);
+                }
             }
         } catch (IOException e) {
             /* Connection lost — log to stderr for visibility */
@@ -239,15 +271,24 @@ public class AgentConnection {
             case FIELD_WATCH:
             case JMX_BROWSE:
             case THREAD_DUMP_MSG:
-            case DEADLOCK_MSG:
             case GC_ROOT_MSG:
                 /* These are handled via listeners set by DiagnosticToolsPanel */
                 if (diagnosticListener != null) diagnosticListener.onDiagnosticMessage(msg.getType(), msg);
                 break;
+            case DEADLOCK_MSG:
+                processDeadlock(msg);
+                if (diagnosticListener != null) diagnosticListener.onDiagnosticMessage(msg.getType(), msg);
+                break;
+            case CLASS_INFO:
+                /* Class list responses (DEBUG_CMD_LIST_CLASSES) go to the class browser / CLI.
+                 * Per-class-load notifications use a different layout and are not forwarded. */
+                if (diagnosticListener != null && isClassListPayload(msg)) {
+                    diagnosticListener.onDiagnosticMessage(msg.getType(), msg);
+                }
+                break;
             case JMX_DATA:
                 processJmxData(msg);
                 break;
-            case CLASS_INFO:
             case MONITOR_EVENT:
             case FINALIZER:
             case THREAD_CPU:
@@ -276,19 +317,21 @@ public class AgentConnection {
         int frameCount = msg.readU16(16);
         int off = 18;
 
-        CpuSample.StackFrame[] frames = new CpuSample.StackFrame[frameCount];
+        List<CpuSample.StackFrame> frameList = new ArrayList<CpuSample.StackFrame>();
         for (int i = 0; i < frameCount && off + 12 <= msg.getPayloadLength(); i++) {
             long methodId = msg.readU64(off);
             int lineNo = msg.readI32(off + 8);
-            frames[i] = new CpuSample.StackFrame(methodId, lineNo);
+            CpuSample.StackFrame frame = new CpuSample.StackFrame(methodId, lineNo);
             /* Resolve names from cache */
             String[] names = methodNameCache.get(Long.valueOf(methodId));
             if (names != null) {
-                frames[i].setClassName(names[0]);
-                frames[i].setMethodName(names[1]);
+                frame.setClassName(names[0]);
+                frame.setMethodName(names[1]);
             }
+            frameList.add(frame);
             off += 12;
         }
+        CpuSample.StackFrame[] frames = frameList.toArray(new CpuSample.StackFrame[frameList.size()]);
         store.storeCpuSample(new CpuSample(timestamp, threadId, frames));
     }
 
@@ -330,6 +373,7 @@ public class AgentConnection {
     private void processThreadEvent(EventMessage msg) {
         if (msg.getPayloadLength() < 18) return;
         long timestamp = msg.readU64(0);
+        int eventType = msg.readU8(8);
         long threadId = msg.readU64(9);
         int off = 17;
         String name = msg.readString(off);
@@ -342,6 +386,10 @@ public class AgentConnection {
         }
         if (off + 1 <= msg.getPayloadLength()) {
             daemon = msg.readU8(off) != 0;
+        }
+        /* THREAD_EVENT with END type: the thread is gone. The store drops TERMINATED threads. */
+        if (msg.getType() == MessageType.THREAD_EVENT && eventType == THREAD_EVENT_END) {
+            state = ThreadInfo.STATE_TERMINATED;
         }
         store.storeThreadInfo(new ThreadInfo(timestamp, threadId, name, state, daemon));
     }
@@ -468,7 +516,8 @@ public class AgentConnection {
             int frameCount = msg.readU16(off);
             off += 2;
             frames = new ExceptionEvent.StackFrame[frameCount];
-            for (int i = 0; i < frameCount && off + 12 <= msg.getPayloadLength(); i++) {
+            int n = 0;
+            for (int i = 0; i < frameCount && off + 12 <= msg.getPayloadLength(); i++, n++) {
                 long methodId = msg.readU64(off);
                 int lineNo = msg.readI32(off + 8);
                 off += 12;
@@ -477,6 +526,7 @@ public class AgentConnection {
                 String mn = names != null ? names[1] : "";
                 frames[i] = new ExceptionEvent.StackFrame(cn, mn, lineNo);
             }
+            frames = trimArray(frames, n);
         }
 
         store.storeException(new ExceptionEvent(
@@ -631,14 +681,15 @@ public class AgentConnection {
         int entryCount = msg.readU16(16);
         int off = 18;
 
-        ClassHistogram.Entry[] entries = new ClassHistogram.Entry[entryCount];
+        List<ClassHistogram.Entry> entryList = new ArrayList<ClassHistogram.Entry>();
         for (int i = 0; i < entryCount && off + 6 <= msg.getPayloadLength(); i++) {
             String className = msg.readString(off);
             off += msg.stringFieldLength(off);
             int instanceCount = msg.readI32(off); off += 4;
             long totalSize = msg.readI64(off); off += 8;
-            entries[i] = new ClassHistogram.Entry(className, instanceCount, totalSize);
+            entryList.add(new ClassHistogram.Entry(className, instanceCount, totalSize));
         }
+        ClassHistogram.Entry[] entries = entryList.toArray(new ClassHistogram.Entry[entryList.size()]);
         store.storeClassHistogram(new ClassHistogram(timestamp, elapsedNanos, entries));
     }
 
@@ -669,7 +720,7 @@ public class AgentConnection {
         int collectorCount = msg.readU16(8);
         int off = 10;
 
-        GcDetail.CollectorInfo[] collectors = new GcDetail.CollectorInfo[collectorCount];
+        List<GcDetail.CollectorInfo> collectorList = new ArrayList<GcDetail.CollectorInfo>();
         for (int i = 0; i < collectorCount && off + 2 <= msg.getPayloadLength(); i++) {
             String name = msg.readString(off);
             off += msg.stringFieldLength(off);
@@ -677,13 +728,16 @@ public class AgentConnection {
             long gcTime = msg.readI64(off); off += 8;
             int poolCount = msg.readU16(off); off += 2;
 
-            String[] pools = new String[poolCount];
+            List<String> poolList = new ArrayList<String>();
             for (int p = 0; p < poolCount && off + 2 <= msg.getPayloadLength(); p++) {
-                pools[p] = msg.readString(off);
+                poolList.add(msg.readString(off));
                 off += msg.stringFieldLength(off);
             }
-            collectors[i] = new GcDetail.CollectorInfo(name, gcCount, gcTime, pools);
+            String[] pools = poolList.toArray(new String[poolList.size()]);
+            collectorList.add(new GcDetail.CollectorInfo(name, gcCount, gcTime, pools));
         }
+        GcDetail.CollectorInfo[] collectors =
+                collectorList.toArray(new GcDetail.CollectorInfo[collectorList.size()]);
         store.storeGcDetail(new GcDetail(timestamp, collectors));
     }
 
@@ -694,12 +748,14 @@ public class AgentConnection {
         int off = 10;
 
         ClassloaderStats.LoaderInfo[] loaders = new ClassloaderStats.LoaderInfo[loaderCount];
-        for (int i = 0; i < loaderCount && off + 2 <= msg.getPayloadLength(); i++) {
+        int n = 0;
+        for (; n < loaderCount && off + 2 <= msg.getPayloadLength(); n++) {
             String loaderClass = msg.readString(off);
             off += msg.stringFieldLength(off);
             int classCount = msg.readI32(off); off += 4;
-            loaders[i] = new ClassloaderStats.LoaderInfo(loaderClass, classCount);
+            loaders[n] = new ClassloaderStats.LoaderInfo(loaderClass, classCount);
         }
+        loaders = trimArray(loaders, n);
         store.storeClassloaderStats(new ClassloaderStats(timestamp, loaders));
     }
 
@@ -723,7 +779,9 @@ public class AgentConnection {
     }
 
     private void processNetworkImpl(EventMessage msg) {
-        /* Wire: timestamp(8) + 8 counters * i64(8) + socketCount(2) + per-socket(17 each) */
+        /* Wire: timestamp(8) + 8 counters * i64(8) + socketCount(2) + per-socket entries.
+         * Basic socket entry (C agent): 21 bytes.
+         * Extended entry (DemoAgent): 21 bytes + bytesIn(8) + bytesOut(8) + reqCount(4) + svcName(str). */
         if (msg.getPayloadLength() < 74) return;
         long timestamp = msg.readU64(0);
         int off = 8;
@@ -737,8 +795,13 @@ public class AgentConnection {
         long currEstab = msg.readI64(off); off += 8;
 
         int socketCount = msg.readU16(off); off += 2;
+        /* Decide the per-socket layout once for the whole message: an extended entry needs at
+         * least 43 bytes (21 basic + 20 counters + 2 string length), so a payload that cannot hold
+         * socketCount extended entries uses the basic 21-byte layout. */
+        int remaining = msg.getPayloadLength() - off;
+        boolean extended = socketCount > 0 && remaining >= socketCount * (SOCKET_BASIC_SIZE + 22);
         java.util.List<NetworkSnapshot.SocketInfo> socketList = new java.util.ArrayList<NetworkSnapshot.SocketInfo>();
-        for (int i = 0; i < socketCount && off + 21 <= msg.getPayloadLength(); i++) {
+        for (int i = 0; i < socketCount && off + SOCKET_BASIC_SIZE <= msg.getPayloadLength(); i++) {
             long localAddr = msg.readU32(off); off += 4;
             int localPort = msg.readU16(off); off += 2;
             long remoteAddr = msg.readU32(off); off += 4;
@@ -750,7 +813,7 @@ public class AgentConnection {
             long bytesIn = 0, bytesOut = 0;
             int reqCount = 0;
             String svcName = "";
-            if (off + 20 <= msg.getPayloadLength()) {
+            if (extended && off + 20 <= msg.getPayloadLength()) {
                 bytesIn = msg.readI64(off); off += 8;
                 bytesOut = msg.readI64(off); off += 8;
                 reqCount = msg.readI32(off); off += 4;
@@ -789,15 +852,31 @@ public class AgentConnection {
         CpuUsageSnapshot.ThreadCpuInfo[] threads = null;
         if (off + 2 <= msg.getPayloadLength()) {
             int threadCount = msg.readU16(off); off += 2;
-            threads = new CpuUsageSnapshot.ThreadCpuInfo[threadCount];
+            List<CpuUsageSnapshot.ThreadCpuInfo> threadList =
+                    new ArrayList<CpuUsageSnapshot.ThreadCpuInfo>();
+            long elapsedMs = lastCpuUsageTimestamp > 0 ? timestamp - lastCpuUsageTimestamp : 0;
+            Map<Long, Long> currentCpuMs = new java.util.HashMap<Long, Long>();
             for (int i = 0; i < threadCount && off + 10 <= msg.getPayloadLength(); i++) {
                 long threadId = msg.readU64(off); off += 8;
                 String name = msg.readString(off); off += msg.stringFieldLength(off);
                 long cpuTime = msg.readI64(off); off += 8;
                 double cpuPct = msg.readI64(off) / 1000.0; off += 8;
                 String state = msg.readString(off); off += msg.stringFieldLength(off);
-                threads[i] = new CpuUsageSnapshot.ThreadCpuInfo(threadId, name, cpuTime, cpuPct, state);
+                /* Agents send cumulative CPU time and 0 for the per-thread %: derive the %
+                 * from the CPU time delta since the previous snapshot. */
+                Long prev = prevThreadCpuMs.get(Long.valueOf(threadId));
+                if (cpuPct <= 0 && prev != null && elapsedMs > 0) {
+                    long deltaMs = cpuTime - prev.longValue();
+                    if (deltaMs > 0) {
+                        cpuPct = Math.min(100.0, deltaMs * 100.0 / elapsedMs);
+                    }
+                }
+                currentCpuMs.put(Long.valueOf(threadId), Long.valueOf(cpuTime));
+                threadList.add(new CpuUsageSnapshot.ThreadCpuInfo(threadId, name, cpuTime, cpuPct, state));
             }
+            threads = threadList.toArray(new CpuUsageSnapshot.ThreadCpuInfo[threadList.size()]);
+            prevThreadCpuMs = currentCpuMs;
+            lastCpuUsageTimestamp = timestamp;
         }
         if (threads == null) threads = new CpuUsageSnapshot.ThreadCpuInfo[0];
 
@@ -823,7 +902,8 @@ public class AgentConnection {
             procCount = msg.readU16(off); off += 2;
         }
         ProcessInfo.ProcessEntry[] procs = new ProcessInfo.ProcessEntry[procCount];
-        for (int i = 0; i < procCount && off + 4 <= msg.getPayloadLength(); i++) {
+        int n = 0;
+        for (int i = 0; i < procCount && off + 4 <= msg.getPayloadLength(); i++, n++) {
             int pid = msg.readI32(off); off += 4;
             String name = msg.readString(off); off += msg.stringFieldLength(off);
             double cpuPct = msg.readI64(off) / 1000.0; off += 8;
@@ -832,6 +912,7 @@ public class AgentConnection {
             String state = msg.readString(off); off += msg.stringFieldLength(off);
             procs[i] = new ProcessInfo.ProcessEntry(pid, name, cpuPct, rss, threads, state);
         }
+        procs = trimArray(procs, n);
         store.storeProcessInfo(new ProcessInfo(
                 timestamp, totalMem, freeMem, swapTotal, swapUsed,
                 load1, load5, load15, totalProcs, procs));
@@ -872,11 +953,13 @@ public class AgentConnection {
         if (off + 2 <= msg.getPayloadLength()) {
             int frameCount = msg.readU16(off); off += 2;
             frames = new LockEvent.StackFrame[frameCount];
-            for (int i = 0; i < frameCount && off + 4 <= msg.getPayloadLength(); i++) {
+            int n = 0;
+            for (; n < frameCount && off + 4 <= msg.getPayloadLength(); n++) {
                 String cn = msg.readString(off); off += msg.stringFieldLength(off);
                 String mn = msg.readString(off); off += msg.stringFieldLength(off);
-                frames[i] = new LockEvent.StackFrame(cn, mn);
+                frames[n] = new LockEvent.StackFrame(cn, mn);
             }
+            frames = trimArray(frames, n);
         }
 
         store.storeLockEvent(new LockEvent(
@@ -1046,12 +1129,14 @@ public class AgentConnection {
         int varCount = 0;
         if (off + 2 <= msg.getPayloadLength()) { varCount = msg.readU16(off); off += 2; }
         BreakpointHit.DebugVariable[] vars = new BreakpointHit.DebugVariable[varCount];
-        for (int i = 0; i < varCount && off + 2 <= msg.getPayloadLength(); i++) {
+        int nVars = 0;
+        for (int i = 0; i < varCount && off + 2 <= msg.getPayloadLength(); i++, nVars++) {
             String vName = msg.readString(off); off += msg.stringFieldLength(off);
             String vType = msg.readString(off); off += msg.stringFieldLength(off);
             String vValue = msg.readString(off); off += msg.stringFieldLength(off);
             vars[i] = new BreakpointHit.DebugVariable(vName, vType, vValue);
         }
+        vars = trimArray(vars, nVars);
 
         /* Class bytes (optional, may come separately) */
         byte[] classBytes = null;
@@ -1071,7 +1156,10 @@ public class AgentConnection {
 
     private void processDebugClassBytes(EventMessage msg) {
         if (msg.getPayloadLength() < 10) return;
-        int off = 0;
+        /* Wire (agent.c): timestamp(8) + className(str) + bytecodeLen(u32) + bytecode.
+         * Fall back to a layout without timestamp only if that one is the consistent one. */
+        int off = 8;
+        if (!isClassBytesLayout(msg, 8) && isClassBytesLayout(msg, 0)) off = 0;
         String className = msg.readString(off); off += msg.stringFieldLength(off);
         int cbLen = 0;
         if (off + 4 <= msg.getPayloadLength()) { cbLen = msg.readI32(off); off += 4; }
@@ -1082,6 +1170,58 @@ public class AgentConnection {
         }
         ClassBytesListener l = classBytesListener;
         if (l != null && classBytes != null) l.onClassBytes(className, classBytes);
+    }
+
+    /** Shrinks an array filled only up to n entries (payload shorter than the declared count). */
+    private static <T> T[] trimArray(T[] arr, int n) {
+        return n >= arr.length ? arr : java.util.Arrays.copyOf(arr, n);
+    }
+
+    /** True if a className(str) + len(u32) + bytes block starting at off fills the payload exactly. */
+    private static boolean isClassBytesLayout(EventMessage msg, int off) {
+        int len = msg.getPayloadLength();
+        if (off + 2 > len) return false;
+        int afterName = off + msg.stringFieldLength(off);
+        if (afterName + 4 > len) return false;
+        long cbLen = msg.readU32(afterName);
+        return afterName + 4 + cbLen == len;
+    }
+
+    /**
+     * True if a CLASS_INFO payload is a class-list response:
+     * timestamp(8) + count(u16) + count strings, consuming the payload exactly.
+     */
+    static boolean isClassListPayload(EventMessage msg) {
+        int len = msg.getPayloadLength();
+        if (len < 10) return false;
+        int count = msg.readU16(8);
+        int off = 10;
+        for (int i = 0; i < count; i++) {
+            if (off + 2 > len) return false;
+            off += msg.stringFieldLength(off);
+        }
+        return off == len;
+    }
+
+    /**
+     * MSG_DEADLOCK: timestamp(8) + found(u8) + chainCount(u16) + description(str)...
+     * When a deadlock is reported, also store a DEADLOCK lock event so the
+     * diagnosis engine (ThreadContentionRule) can raise an alarm.
+     */
+    private void processDeadlock(EventMessage msg) {
+        if (msg.getPayloadLength() < 9) return;
+        long timestamp = msg.readU64(0);
+        boolean found = msg.readU8(8) != 0;
+        if (!found) return;
+        String description = "";
+        if (msg.getPayloadLength() >= 13 && msg.readU16(9) > 0) {
+            description = msg.readString(11);
+        }
+        String firstLine = description;
+        int nl = firstLine.indexOf('\n');
+        if (nl >= 0) firstLine = firstLine.substring(0, nl);
+        store.storeLockEvent(new LockEvent(timestamp, LockEvent.DEADLOCK, firstLine,
+                "deadlock", 0, 0, "", 0, 0, null));
     }
 
     private void processInstrEvent(EventMessage msg) {
@@ -1141,7 +1281,8 @@ public class AgentConnection {
         int queueCount = msg.readU16(off); off += 2;
 
         QueueStats.QueueInfo[] queues = new QueueStats.QueueInfo[queueCount];
-        for (int i = 0; i < queueCount && off + 2 <= msg.getPayloadLength(); i++) {
+        int n = 0;
+        for (int i = 0; i < queueCount && off + 2 <= msg.getPayloadLength(); i++, n++) {
             String name = msg.readString(off); off += msg.stringFieldLength(off);
             String type = msg.readString(off); off += msg.stringFieldLength(off);
             long depth = 0, enqRate = 0, deqRate = 0, totalEnq = 0, totalDeq = 0, lag = 0, oldest = 0;
@@ -1160,6 +1301,7 @@ public class AgentConnection {
             queues[i] = new QueueStats.QueueInfo(name, type, depth, enqRate, deqRate,
                     consumers, producers, totalEnq, totalDeq, lag, oldest);
         }
+        queues = trimArray(queues, n);
         store.storeQueueStats(new QueueStats(timestamp, queues));
     }
 

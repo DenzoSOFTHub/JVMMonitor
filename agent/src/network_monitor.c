@@ -163,7 +163,7 @@ static void *poll_fn(void *arg) {
     network_monitor_t *nm = (network_monitor_t *)arg;
     while (jvmmon_atomic_load(&nm->running)) {
         collect_and_send(nm);
-        jvmmon_sleep_ms(nm->interval_ms);
+        jvmmon_sleep_while(&nm->running, nm->interval_ms);
     }
     return NULL;
 }

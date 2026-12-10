@@ -47,11 +47,11 @@ public final class ExceptionEvent {
         this.message = message;
         this.causeClass = causeClass;
         this.causeMessage = causeMessage;
-        this.throwClass = throwClass;
+        this.throwClass = toJavaName(throwClass);
         this.throwMethod = throwMethod;
         this.throwLocation = throwLocation;
         this.caught = caught;
-        this.catchClass = catchClass;
+        this.catchClass = toJavaName(catchClass);
         this.catchMethod = catchMethod;
         this.stackFrames = stackFrames;
     }
@@ -82,6 +82,14 @@ public final class ExceptionEvent {
             sb.append("    at ").append(stackFrames[i].getDisplayName());
         }
         return sb.toString();
+    }
+
+    /** JVM signatures ("Ljava/lang/Integer;", as the native agent sends them) to Java names. */
+    static String toJavaName(String name) {
+        if (name != null && name.length() > 2 && name.charAt(0) == 'L' && name.endsWith(";")) {
+            return name.substring(1, name.length() - 1).replace('/', '.');
+        }
+        return name;
     }
 
     public String getDisplayName() {

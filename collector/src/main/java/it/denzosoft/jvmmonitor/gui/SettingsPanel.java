@@ -352,7 +352,7 @@ public class SettingsPanel extends JPanel {
         BufferedWriter w = null;
         try {
             w = new BufferedWriter(new FileWriter(fc.getSelectedFile()));
-            w.write("# JVMMonitor Settings v1.1.0\n\n");
+            w.write("# JVMMonitor Settings v" + it.denzosoft.jvmmonitor.Version.NUMBER + "\n\n");
 
             w.write("# Connection\n");
             w.write("connection.host=" + hostField.getText().trim() + "\n");

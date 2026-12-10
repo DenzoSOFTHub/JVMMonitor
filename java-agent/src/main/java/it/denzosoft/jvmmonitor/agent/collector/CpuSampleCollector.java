@@ -21,6 +21,9 @@ public class CpuSampleCollector extends AbstractCollector {
     private final ThreadMXBean threadBean = ManagementFactory.getThreadMXBean();
     private static final int MAX_SENT_METHODS = 10000;
     private final java.util.Set sentMethodIds = new java.util.HashSet();
+    private int sentEpoch = -1;
+    /* Thread id -> CPU time (ns) at the previous sample, to skip RUNNABLE threads parked in native code */
+    private Map<Long, Long> lastCpuNs = new HashMap<Long, Long>();
 
     public CpuSampleCollector(MessageQueue queue, AgentConfig config) {
         super(queue);
@@ -37,8 +40,39 @@ public class CpuSampleCollector extends AbstractCollector {
         /* Get all thread stack traces */
         java.lang.management.ThreadInfo[] infos = threadBean.dumpAllThreads(false, false);
 
+        /* A new collector has no names for ids sent to the previous one */
+        int epoch = it.denzosoft.jvmmonitor.agent.transport.TransportServer.getConnectionEpoch();
+        if (epoch != sentEpoch) {
+            sentMethodIds.clear();
+            sentEpoch = epoch;
+        }
+
+        boolean cpuTimeOk = false;
+        try {
+            cpuTimeOk = threadBean.isThreadCpuTimeSupported() && threadBean.isThreadCpuTimeEnabled();
+        } catch (Throwable e) {
+            cpuTimeOk = false;
+        }
+        Map<Long, Long> cpuNow = new HashMap<Long, Long>();
+
         for (int t = 0; t < infos.length; t++) {
             if (infos[t] == null) continue;
+            /* CPU profile: only threads that can be on CPU, and never the agent's own threads */
+            if (infos[t].getThreadState() != Thread.State.RUNNABLE) continue;
+            String tname = infos[t].getThreadName();
+            if (tname != null && tname.startsWith("jvmmonitor-")) continue;
+            if (cpuTimeOk) {
+                /* RUNNABLE also covers threads blocked in native calls (socket reads,
+                   Reference Handler...): count the thread only if it used CPU since last time */
+                long tid = infos[t].getThreadId();
+                long cpu = threadBean.getThreadCpuTime(tid);
+                if (cpu >= 0) {
+                    Long key = Long.valueOf(tid);
+                    cpuNow.put(key, Long.valueOf(cpu));
+                    Long prev = lastCpuNs.get(key);
+                    if (prev != null && cpu - prev.longValue() <= 0) continue;
+                }
+            }
             StackTraceElement[] stack = infos[t].getStackTrace();
             if (stack == null || stack.length == 0) continue;
 
@@ -63,6 +97,7 @@ public class CpuSampleCollector extends AbstractCollector {
 
             queue.enqueue(pb.buildMessage(MSG_CPU_SAMPLE));
         }
+        if (cpuTimeOk) lastCpuNs = cpuNow;
     }
 
     private void sendMethodInfo(long methodId, String className, String methodName) {

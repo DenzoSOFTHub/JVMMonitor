@@ -114,14 +114,14 @@ static void *poll_thread_fn(void *arg) {
     memory_monitor_t *mm = (memory_monitor_t *)arg;
     JNIEnv *env;
 
-    if ((*mm->agent->jvm)->AttachCurrentThread(mm->agent->jvm, (void **)&env, NULL) != JNI_OK) {
+    if (agent_attach_thread("JVMMonitor-Memory", &env) != 0) {
         return NULL;
     }
 
     while (jvmmon_atomic_load(&mm->running)) {
         if (!jvmmon_atomic_load(&mm->agent->running)) break;
         collect_memory_snapshot(mm);
-        jvmmon_sleep_ms(mm->interval_ms);
+        jvmmon_sleep_while(&mm->running, mm->interval_ms);
     }
 
     (*mm->agent->jvm)->DetachCurrentThread(mm->agent->jvm);

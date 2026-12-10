@@ -39,6 +39,12 @@ public class InMemoryEventStore implements EventStore {
                 }
             });
 
+    /* Stale thread eviction: entries not refreshed within max(10 s, 3 x snapshot interval) */
+    private static final long MIN_THREAD_STALE_MS = 10000;
+    private static final long THREAD_ROUND_GAP_MS = 500;
+    private long lastThreadRoundTs;      /* guarded by latestThreads */
+    private long threadRoundIntervalMs;  /* guarded by latestThreads */
+
     private static final int SNAPSHOT_CAPACITY = 1000;
 
     private final OsMetrics[] osMetricsHistory;
@@ -121,7 +127,39 @@ public class InMemoryEventStore implements EventStore {
     }
 
     public void storeThreadInfo(ThreadInfo info) {
-        latestThreads.put(Long.valueOf(info.getThreadId()), info);
+        Long key = Long.valueOf(info.getThreadId());
+        synchronized (latestThreads) {
+            if (info.getState() == ThreadInfo.STATE_TERMINATED) {
+                /* Thread ended: drop it instead of keeping it forever */
+                latestThreads.remove(key);
+            } else {
+                latestThreads.put(key, info);
+            }
+            evictStaleThreads(info.getTimestamp());
+        }
+    }
+
+    /**
+     * Removes threads that were not refreshed by recent snapshots. Agents send a full
+     * thread snapshot every poll interval; a thread absent from the last ~3 rounds is gone.
+     * The sweep runs once per snapshot round (when the agent timestamp advances), so the
+     * cost is O(threads) per round, not per message. Caller holds the latestThreads lock.
+     */
+    private void evictStaleThreads(long ts) {
+        if (ts <= 0) return;
+        if (lastThreadRoundTs != 0 && Math.abs(ts - lastThreadRoundTs) < THREAD_ROUND_GAP_MS) return;
+        if (lastThreadRoundTs != 0 && ts > lastThreadRoundTs) {
+            threadRoundIntervalMs = ts - lastThreadRoundTs;
+        }
+        lastThreadRoundTs = ts;
+        long window = Math.max(MIN_THREAD_STALE_MS, 3 * threadRoundIntervalMs);
+        Iterator it = latestThreads.values().iterator();
+        while (it.hasNext()) {
+            ThreadInfo t = (ThreadInfo) it.next();
+            if (Math.abs(ts - t.getTimestamp()) > window) {
+                it.remove();
+            }
+        }
     }
 
     public synchronized void storeMemorySnapshot(MemorySnapshot snapshot) {

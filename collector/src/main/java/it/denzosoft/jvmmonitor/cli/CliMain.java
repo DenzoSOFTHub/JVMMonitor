@@ -28,7 +28,7 @@ public class CliMain {
 
     public static void main(String[] args) {
         collector = new JVMMonitorCollector();
-        System.out.println("JVMMonitor v1.1.0");
+        System.out.println(it.denzosoft.jvmmonitor.Version.DISPLAY);
 
         /* Parse initial command from args */
         if (args.length > 0) {
@@ -418,9 +418,11 @@ public class CliMain {
         System.out.println("=== Memory ===");
         System.out.println("Heap:     " + mem.getHeapUsedMB() + " / " + mem.getHeapMaxMB() +
                 String.format(" (%.1f%%)", mem.getHeapUsagePercent()));
-        System.out.println(String.format("Non-Heap: %.1f MB / %.1f MB",
-                mem.getNonHeapUsed() / (1024.0 * 1024.0),
-                mem.getNonHeapMax() / (1024.0 * 1024.0)));
+        /* Non-heap max is -1 when undefined (no MaxMetaspaceSize) */
+        String nonHeapMax = mem.getNonHeapMax() < 0 ? "unlimited"
+                : String.format("%.1f MB", mem.getNonHeapMax() / (1024.0 * 1024.0));
+        System.out.println(String.format("Non-Heap: %.1f MB / %s",
+                mem.getNonHeapUsed() / (1024.0 * 1024.0), nonHeapMax));
         double growth = collector.getAnalysisContext().getHeapGrowthRateMBPerHour(5);
         System.out.println(String.format("Growth:   %.1f MB/h (last 5 min trend)", growth));
     }
@@ -823,7 +825,11 @@ public class CliMain {
             profilerStartTs = System.currentTimeMillis();
             AgentConnection conn = collector.getConnection();
             if (conn != null && conn.isConnected()) {
-                try { conn.enableModule("alloc", 1, null, 0); } catch (Exception e) { /* ignore */ }
+                try {
+                    conn.setCpuSampling(true);
+                } catch (Exception e) {
+                    System.err.println("[JVMMonitor] Cannot start CPU sampling: " + e.getMessage());
+                }
             }
             System.out.println("CPU profiler started. Collecting samples...");
         } else if ("stop".equals(sub) || "hotmethods".equals(sub)) {
@@ -832,6 +838,12 @@ public class CliMain {
                 return;
             }
             long now = System.currentTimeMillis();
+            if ("stop".equals(sub)) {
+                AgentConnection stopConn = collector.getConnection();
+                if (stopConn != null && stopConn.isConnected()) {
+                    try { stopConn.setCpuSampling(false); } catch (Exception e) { /* report anyway */ }
+                }
+            }
             List<CpuSample> samples = collector.getStore().getCpuSamples(profilerStartTs, now);
             if (samples.isEmpty()) {
                 System.out.println("No CPU samples collected.");
@@ -1211,7 +1223,8 @@ public class CliMain {
         System.out.println("Loading classes" + (filter.length() > 0 ? " matching " + filter + "..." : " (all)..."));
 
         /* Register listener for CLASS_INFO responses */
-        final java.util.List classNames = new java.util.ArrayList();
+        /* Filled by the reader thread, read here after the wait: must be synchronized */
+        final java.util.List classNames = java.util.Collections.synchronizedList(new java.util.ArrayList());
         conn.setDiagnosticListener(new AgentConnection.DiagnosticListener() {
             public void onDiagnosticMessage(it.denzosoft.jvmmonitor.protocol.MessageType type,
                                              it.denzosoft.jvmmonitor.protocol.EventMessage msg) {
@@ -1236,11 +1249,17 @@ public class CliMain {
             return;
         }
 
+        /* Snapshot the received names (late responses may still be arriving) */
+        java.util.List received;
+        synchronized (classNames) {
+            received = new java.util.ArrayList(classNames);
+        }
+
         /* Filter out inner classes from display */
         java.util.List outerClasses = new java.util.ArrayList();
         int innerCount = 0;
-        for (int i = 0; i < classNames.size(); i++) {
-            String name = (String) classNames.get(i);
+        for (int i = 0; i < received.size(); i++) {
+            String name = (String) received.get(i);
             String simpleName = name.contains(".") ? name.substring(name.lastIndexOf('.') + 1) : name;
             if (simpleName.contains("$")) {
                 innerCount++;
@@ -1255,8 +1274,8 @@ public class CliMain {
             /* Count inner classes for this outer */
             String outer = (String) outerClasses.get(i);
             int inners = 0;
-            for (int j = 0; j < classNames.size(); j++) {
-                String cls = (String) classNames.get(j);
+            for (int j = 0; j < received.size(); j++) {
+                String cls = (String) received.get(j);
                 if (cls.startsWith(outer + "$")) inners++;
             }
             String suffix = inners > 0 ? " (+" + inners + " inner)" : "";
@@ -1281,7 +1300,7 @@ public class CliMain {
             conn.debugGetClassBytes(className);
             /* Also request inner classes */
             /* We need the class list to find inners — do a quick list */
-            final java.util.List allNames = new java.util.ArrayList();
+            final java.util.List allNames = java.util.Collections.synchronizedList(new java.util.ArrayList());
             conn.setDiagnosticListener(new AgentConnection.DiagnosticListener() {
                 public void onDiagnosticMessage(it.denzosoft.jvmmonitor.protocol.MessageType type,
                                                  it.denzosoft.jvmmonitor.protocol.EventMessage msg) {
@@ -1301,9 +1320,13 @@ public class CliMain {
             conn.listClasses(pkg);
             Thread.sleep(2000);
 
+            java.util.List names;
+            synchronized (allNames) {
+                names = new java.util.ArrayList(allNames);
+            }
             int innerRequested = 0;
-            for (int i = 0; i < allNames.size(); i++) {
-                String cls = (String) allNames.get(i);
+            for (int i = 0; i < names.size(); i++) {
+                String cls = (String) names.get(i);
                 if (cls.startsWith(className + "$")) {
                     conn.debugGetClassBytes(cls);
                     innerRequested++;
@@ -1373,7 +1396,7 @@ public class CliMain {
             String file = parts.length > 2 ? parts[2] : "jvmmonitor.settings";
             try {
                 BufferedWriter w = new BufferedWriter(new FileWriter(file));
-                w.write("# JVMMonitor Settings v1.1.0\n\n");
+                w.write("# JVMMonitor Settings v" + it.denzosoft.jvmmonitor.Version.NUMBER + "\n\n");
                 w.write("# Connection\n");
                 w.write("connection.host=127.0.0.1\n");
                 w.write("connection.port=9090\n\n");

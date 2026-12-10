@@ -47,22 +47,36 @@ int             jvmmon_socket_connect(jvmmon_socket_t sock, const char *host, in
 int             jvmmon_socket_send(jvmmon_socket_t sock, const void *buf, int len);
 int             jvmmon_socket_recv(jvmmon_socket_t sock, void *buf, int len);
 void            jvmmon_socket_close(jvmmon_socket_t sock);
+/* Shut down both directions without releasing the descriptor: wakes threads
+ * blocked in recv()/send() (and accept() on Linux) on this socket. */
+void            jvmmon_socket_shutdown(jvmmon_socket_t sock);
+/* Wait until the socket is readable (data, EOF, error or pending connection).
+ * Returns 1 if readable, 0 on timeout, -1 on error. */
+int             jvmmon_socket_wait_readable(jvmmon_socket_t sock, int timeout_ms);
 int             jvmmon_socket_set_nodelay(jvmmon_socket_t sock, int enabled);
 jvmmon_socket_t jvmmon_socket_listen(const char *host, int port, int backlog);
 jvmmon_socket_t jvmmon_socket_accept(jvmmon_socket_t server_sock);
 
 /* ── Thread ─────────────────────────────────────────── */
 
+/* 'started' is 1 between a successful create and the join/detach, so that
+ * joining a never-started (zeroed) or already-joined thread is a no-op. */
 #ifdef _WIN32
-typedef struct { HANDLE handle; } jvmmon_thread_t;
+typedef struct { HANDLE handle; DWORD id; int started; } jvmmon_thread_t;
 #else
-typedef struct { pthread_t handle; } jvmmon_thread_t;
+typedef struct { pthread_t handle; int started; } jvmmon_thread_t;
 #endif
 
 typedef void *(*jvmmon_thread_fn)(void *arg);
 
 int      jvmmon_thread_create(jvmmon_thread_t *thread, jvmmon_thread_fn fn, void *arg);
+/* Idempotent; joining the calling thread itself is skipped (no self-deadlock). */
 void     jvmmon_thread_join(jvmmon_thread_t *thread);
+/* Release the thread's resources without waiting for it to finish. */
+void     jvmmon_thread_detach(jvmmon_thread_t *thread);
+/* Returns 1 if 'thread' is the calling thread. */
+int      jvmmon_thread_is_current(const jvmmon_thread_t *thread);
+void     jvmmon_thread_yield(void);
 uint64_t jvmmon_thread_id(void);
 
 /* ── Mutex ──────────────────────────────────────────── */
@@ -83,6 +97,8 @@ void jvmmon_mutex_destroy(jvmmon_mutex_t *m);
 uint64_t jvmmon_time_nanos(void);
 uint64_t jvmmon_time_millis(void);
 void     jvmmon_sleep_ms(int ms);
+/* Sleeps up to ms, returning early (within ~100 ms) once *flag becomes 0 */
+void     jvmmon_sleep_while(volatile int32_t *flag, int ms);
 
 /* ── Atomics ────────────────────────────────────────── */
 

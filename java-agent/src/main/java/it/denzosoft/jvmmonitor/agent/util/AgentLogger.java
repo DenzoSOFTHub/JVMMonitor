@@ -31,7 +31,13 @@ public final class AgentLogger {
     }
 
     private static void log(String lvl, String msg) {
-        String ts = ((SimpleDateFormat) SDF.get()).format(new Date());
-        System.err.println("[JVMMonitor " + ts + " " + lvl + "] " + msg);
+        /* Never record the logger's own console writes (FileOutputStream probe) */
+        it.denzosoft.jvmmonitor.agent.instrument.BootBridgeInstaller.suppress();
+        try {
+            String ts = ((SimpleDateFormat) SDF.get()).format(new Date());
+            System.err.println("[JVMMonitor " + ts + " " + lvl + "] " + msg);
+        } finally {
+            it.denzosoft.jvmmonitor.agent.instrument.BootBridgeInstaller.unsuppress();
+        }
     }
 }

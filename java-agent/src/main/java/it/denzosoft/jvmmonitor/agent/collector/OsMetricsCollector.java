@@ -19,20 +19,18 @@ public class OsMetricsCollector extends AbstractCollector {
     private final OperatingSystemMXBean osBean = ManagementFactory.getOperatingSystemMXBean();
     private Method getTotalPhysicalMemory;
     private Method getFreePhysicalMemory;
+    private Method getOpenFdCount;
 
     public OsMetricsCollector(MessageQueue queue, AgentConfig config) {
         super(queue);
         this.intervalMs = 5000; /* every 5 seconds */
 
-        try {
-            getTotalPhysicalMemory = osBean.getClass().getMethod("getTotalPhysicalMemorySize");
-            getTotalPhysicalMemory.setAccessible(true);
-        } catch (Exception e) { /* not available */ }
-
-        try {
-            getFreePhysicalMemory = osBean.getClass().getMethod("getFreePhysicalMemorySize");
-            getFreePhysicalMemory.setAccessible(true);
-        } catch (Exception e) { /* not available */ }
+        /* Public com.sun.management interfaces: reflection on osBean.getClass() (internal
+         * implementation class) + setAccessible fails on Java 9+ */
+        getTotalPhysicalMemory = CpuUsageCollector.lookupOsMethod(osBean, "getTotalPhysicalMemorySize");
+        getFreePhysicalMemory = CpuUsageCollector.lookupOsMethod(osBean, "getFreePhysicalMemorySize");
+        getOpenFdCount = CpuUsageCollector.lookupInterfaceMethod(
+                "com.sun.management.UnixOperatingSystemMXBean", osBean, "getOpenFileDescriptorCount");
     }
 
     public String getName() { return "os"; }
@@ -66,11 +64,9 @@ public class OsMetricsCollector extends AbstractCollector {
         }
 
         /* Try com.sun.management for open FD count */
-        if (fdCount < 0) {
+        if (fdCount < 0 && getOpenFdCount != null) {
             try {
-                Method m = osBean.getClass().getMethod("getOpenFileDescriptorCount");
-                m.setAccessible(true);
-                fdCount = ((Number) m.invoke(osBean)).intValue();
+                fdCount = ((Number) getOpenFdCount.invoke(osBean)).intValue();
             } catch (Exception e) { /* not available */ }
         }
 

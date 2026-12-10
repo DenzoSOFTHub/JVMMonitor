@@ -54,6 +54,7 @@ public class JmxBrowserPanel extends JPanel implements AgentConnection.JmxListen
         refreshBtn = new JButton("Refresh");
         refreshBtn.setBackground(new Color(50, 130, 200));
         refreshBtn.setForeground(Color.WHITE);
+        ColoredButtons.style(refreshBtn);
         refreshBtn.addActionListener(new ActionListener() {
             public void actionPerformed(ActionEvent e) { refresh(); }
         });

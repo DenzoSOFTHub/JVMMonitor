@@ -71,6 +71,33 @@ public class InMemoryEventStoreTest {
     }
 
     @Test
+    public void testTerminatedThreadIsRemoved() {
+        long now = System.currentTimeMillis();
+        store.storeThreadInfo(new ThreadInfo(now, 1L, "main", ThreadInfo.STATE_RUNNABLE, false));
+        store.storeThreadInfo(new ThreadInfo(now, 2L, "worker", ThreadInfo.STATE_RUNNABLE, false));
+        store.storeThreadInfo(new ThreadInfo(now, 2L, "worker", ThreadInfo.STATE_TERMINATED, false));
+        List<ThreadInfo> threads = store.getLatestThreadInfo();
+        assertEquals(1, threads.size());
+        assertEquals(1L, threads.get(0).getThreadId());
+    }
+
+    @Test
+    public void testStaleThreadsEvictedByNewerSnapshots() {
+        long t0 = 1000000L;
+        /* Round 1: threads 1, 2, 3 */
+        for (long id = 1; id <= 3; id++) {
+            store.storeThreadInfo(new ThreadInfo(t0, id, "t" + id, ThreadInfo.STATE_RUNNABLE, false));
+        }
+        /* Rounds every 2 s for 20 s: only thread 1 is still alive */
+        for (int r = 1; r <= 10; r++) {
+            store.storeThreadInfo(new ThreadInfo(t0 + r * 2000L, 1L, "t1", ThreadInfo.STATE_RUNNABLE, false));
+        }
+        List<ThreadInfo> threads = store.getLatestThreadInfo();
+        assertEquals(1, threads.size());
+        assertEquals(1L, threads.get(0).getThreadId());
+    }
+
+    @Test
     public void testThreadInfoUpdatesLatest() {
         long now = System.currentTimeMillis();
         store.storeThreadInfo(new ThreadInfo(now - 1000, 1L, "main", 1, false));

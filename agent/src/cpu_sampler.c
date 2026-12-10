@@ -6,6 +6,7 @@
 #include "jvmmon/cpu_sampler.h"
 #include "jvmmon/log.h"
 #include "jvmmon/protocol.h"
+#include "jvmmon/thread_monitor.h"
 #include <string.h>
 
 #ifndef _WIN32
@@ -13,6 +14,93 @@
 #include <signal.h>
 #include <ucontext.h>
 #endif
+
+/* ── Java thread id of sampled threads (Linux) ───────── */
+
+#ifndef _WIN32
+
+/* initial-exec TLS: accessing it never calls __tls_get_addr (which may
+ * allocate), so it is async-signal-safe inside the SIGPROF handler. */
+static __thread int64_t tls_java_tid __attribute__((tls_model("initial-exec"))) = 0;
+
+#define ENV_MAP_SLOTS  4096   /* power of 2 */
+#define ENV_MAP_PROBES 32
+
+/* Seqlock-protected open-addressing map: the writer makes env_map_seq odd while
+ * it rewrites the table; a reader that sees an odd or changed sequence gives up
+ * (returns 0) instead of waiting, so the signal handler never blocks. */
+static volatile uintptr_t env_map_keys[ENV_MAP_SLOTS];
+static volatile int64_t   env_map_vals[ENV_MAP_SLOTS];
+static volatile int32_t   env_map_seq = 0;
+
+static uint32_t env_map_hash(uintptr_t k) {
+    uint64_t x = (uint64_t)k;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return (uint32_t)x & (ENV_MAP_SLOTS - 1);
+}
+
+void cpu_sampler_set_current_java_thread_id(jlong id) {
+    tls_java_tid = (int64_t)id;
+}
+
+jlong cpu_sampler_current_java_thread_id(void) {
+    return (jlong)tls_java_tid;
+}
+
+void cpu_sampler_update_env_map(const uintptr_t *envs, const int64_t *ids, int n) {
+    int i;
+    jvmmon_atomic_add(&env_map_seq, 1);           /* odd: update in progress */
+    for (i = 0; i < ENV_MAP_SLOTS; i++) env_map_keys[i] = 0;
+    for (i = 0; i < n; i++) {
+        uint32_t h = env_map_hash(envs[i]);
+        int p;
+        if (envs[i] == 0) continue;
+        for (p = 0; p < ENV_MAP_PROBES; p++) {
+            uint32_t s = (h + (uint32_t)p) & (ENV_MAP_SLOTS - 1);
+            if (env_map_keys[s] == 0 || env_map_keys[s] == envs[i]) {
+                env_map_vals[s] = ids[i];
+                env_map_keys[s] = envs[i];
+                break;
+            }
+        }
+    }
+    jvmmon_atomic_add(&env_map_seq, 1);           /* even: stable */
+}
+
+int64_t cpu_sampler_lookup_java_thread_id(const void *env) {
+    int32_t s1, s2;
+    int64_t val = 0;
+    uintptr_t key = (uintptr_t)env;
+    uint32_t h;
+    int p;
+
+    if (tls_java_tid != 0) return tls_java_tid;
+    if (key == 0) return 0;
+    s1 = jvmmon_atomic_load(&env_map_seq);
+    if (s1 & 1) return 0;
+    h = env_map_hash(key);
+    for (p = 0; p < ENV_MAP_PROBES; p++) {
+        uint32_t s = (h + (uint32_t)p) & (ENV_MAP_SLOTS - 1);
+        uintptr_t k = env_map_keys[s];
+        if (k == key) { val = env_map_vals[s]; break; }
+        if (k == 0) break;
+    }
+    s2 = jvmmon_atomic_load(&env_map_seq);
+    return (s1 == s2) ? val : 0;
+}
+
+#else /* _WIN32 */
+
+void cpu_sampler_set_current_java_thread_id(jlong id) { (void)id; }
+jlong cpu_sampler_current_java_thread_id(void) { return 1; /* not used on Windows */ }
+void cpu_sampler_update_env_map(const uintptr_t *envs, const int64_t *ids, int n) {
+    (void)envs; (void)ids; (void)n;
+}
+int64_t cpu_sampler_lookup_java_thread_id(const void *env) { (void)env; return 0; }
+
+#endif /* !_WIN32 */
 
 /* ── SIGPROF handler (Linux) ────────────────────────── */
 
@@ -58,7 +146,8 @@ static void sigprof_handler(int sig, siginfo_t *info, void *ucontext) {
     int i;
 
     off += protocol_encode_u64(payload + off, jvmmon_time_millis());
-    off += protocol_encode_u64(payload + off, jvmmon_thread_id());
+    /* java.lang.Thread.getId() like every other message (0 = unknown thread) */
+    off += protocol_encode_u64(payload + off, (uint64_t)cpu_sampler_lookup_java_thread_id(env));
     off += protocol_encode_u16(payload + off, (uint16_t)trace.num_frames);
 
     for (i = 0; i < trace.num_frames && off < (int)(JVMMON_MAX_PAYLOAD - 12); i++) {
@@ -66,7 +155,8 @@ static void sigprof_handler(int sig, siginfo_t *info, void *ucontext) {
         off += protocol_encode_i32(payload + off, frames[i].lineno);
     }
 
-    agent_send_message(JVMMON_MSG_CPU_SAMPLE, payload, (uint32_t)off);
+    /* Signal context: never spin on the producer lock, drop the sample if held */
+    agent_send_message_try(JVMMON_MSG_CPU_SAMPLE, payload, (uint32_t)off);
     jvmmon_atomic_store(&sampler_lock, 0);
 }
 
@@ -80,7 +170,7 @@ static void *sampler_thread_fn(void *arg) {
     JNIEnv *env;
 
     /* Attach this native thread to the JVM (required for JVMTI calls) */
-    if ((*agent->jvm)->AttachCurrentThread(agent->jvm, (void **)&env, NULL) != JNI_OK) {
+    if (agent_attach_thread("JVMMonitor-CpuSampler", &env) != 0) {
         LOG_ERROR("CPU sampler: failed to attach to JVM");
         return NULL;
     }
@@ -91,7 +181,7 @@ static void *sampler_thread_fn(void *arg) {
      * No need for GetAllThreads/GetThreadInfo — that was wasted work. */
     while (jvmmon_atomic_load(&cs->running)) {
         if (!jvmmon_atomic_load(&agent->running)) break;
-        jvmmon_sleep_ms(cs->interval_ms);
+        jvmmon_sleep_while(&cs->running, cs->interval_ms);
     }
 #else
     /* Windows: use JVMTI GetStackTrace as fallback (safepoint-biased but functional) */
@@ -101,6 +191,14 @@ static void *sampler_thread_fn(void *arg) {
         jthread *threads = NULL;
         jint thread_count = 0;
         jvmtiError err;
+
+        /* Local frame per iteration: GetAllThreads returns jthread local refs
+         * that would otherwise accumulate forever on this attached thread. */
+        if ((*env)->PushLocalFrame(env, 64) != 0) {
+            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+            jvmmon_sleep_while(&cs->running, cs->interval_ms);
+            continue;
+        }
 
         err = (*agent->jvmti)->GetAllThreads(agent->jvmti, &thread_count, &threads);
         if (err == JVMTI_ERROR_NONE && threads != NULL) {
@@ -117,7 +215,8 @@ static void *sampler_thread_fn(void *arg) {
                     int j;
 
                     off += protocol_encode_u64(payload + off, jvmmon_time_millis());
-                    off += protocol_encode_u64(payload + off, (uint64_t)i);
+                    off += protocol_encode_u64(payload + off,
+                               (uint64_t)thread_monitor_java_thread_id(env, threads[i]));
                     off += protocol_encode_u16(payload + off, (uint16_t)frame_count);
 
                     for (j = 0; j < frame_count && off < (int)(JVMMON_MAX_PAYLOAD - 12); j++) {
@@ -132,8 +231,9 @@ static void *sampler_thread_fn(void *arg) {
             }
             (*agent->jvmti)->Deallocate(agent->jvmti, (unsigned char *)threads);
         }
+        (*env)->PopLocalFrame(env, NULL);
 
-        jvmmon_sleep_ms(cs->interval_ms);
+        jvmmon_sleep_while(&cs->running, cs->interval_ms);
     }
 #endif
 
@@ -166,10 +266,12 @@ int cpu_sampler_start(cpu_sampler_t *cs) {
 
     /* Set up interval timer for SIGPROF */
     struct itimerval timer;
-    timer.it_interval.tv_sec = 0;
-    timer.it_interval.tv_usec = cs->interval_ms * 1000;
+    timer.it_interval.tv_sec = cs->interval_ms / 1000;
+    timer.it_interval.tv_usec = (cs->interval_ms % 1000) * 1000;
     timer.it_value = timer.it_interval;
-    setitimer(ITIMER_PROF, &timer, NULL);
+    if (setitimer(ITIMER_PROF, &timer, NULL) != 0) {
+        LOG_ERROR("CPU sampler: setitimer(ITIMER_PROF, %d ms) failed", cs->interval_ms);
+    }
 #endif
 
     return jvmmon_thread_create(&cs->timer_thread, sampler_thread_fn, cs);
@@ -184,8 +286,9 @@ void cpu_sampler_stop(cpu_sampler_t *cs) {
     memset(&timer, 0, sizeof(timer));
     setitimer(ITIMER_PROF, &timer, NULL);
 
-    /* Restore default SIGPROF handler */
-    signal(SIGPROF, SIG_DFL);
+    /* Ignore (do not restore SIG_DFL): a SIGPROF still pending after the timer
+     * is disarmed would otherwise terminate the JVM. */
+    signal(SIGPROF, SIG_IGN);
 #endif
 
     jvmmon_thread_join(&cs->timer_thread);

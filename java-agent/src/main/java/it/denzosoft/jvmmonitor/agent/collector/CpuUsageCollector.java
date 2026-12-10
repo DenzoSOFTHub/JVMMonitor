@@ -34,21 +34,11 @@ public class CpuUsageCollector extends AbstractCollector {
         super(queue);
         this.intervalMs = config.getMonitorInterval();
 
-        /* Try to access com.sun.management methods via reflection */
-        try {
-            getProcessCpuLoad = osBean.getClass().getMethod("getProcessCpuLoad");
-            getProcessCpuLoad.setAccessible(true);
-        } catch (Exception e) { /* not available */ }
-
-        try {
-            getSystemCpuLoad = osBean.getClass().getMethod("getSystemCpuLoad");
-            getSystemCpuLoad.setAccessible(true);
-        } catch (Exception e) { /* not available */ }
-
-        try {
-            getProcessCpuTime = osBean.getClass().getMethod("getProcessCpuTime");
-            getProcessCpuTime.setAccessible(true);
-        } catch (Exception e) { /* not available */ }
+        /* Access com.sun.management methods via the public interface: reflection on the
+         * internal implementation class (osBean.getClass()) fails on Java 9+ */
+        getProcessCpuLoad = lookupOsMethod(osBean, "getProcessCpuLoad");
+        getSystemCpuLoad = lookupOsMethod(osBean, "getSystemCpuLoad");
+        getProcessCpuTime = lookupOsMethod(osBean, "getProcessCpuTime");
 
         lastUptime = rtBean.getUptime();
         lastProcessCpuTime = getProcessCpuTimeValue();
@@ -160,6 +150,25 @@ public class CpuUsageCollector extends AbstractCollector {
         }
 
         queue.enqueue(pb.buildMessage(MSG_CPU_USAGE));
+    }
+
+    /**
+     * Look up a no-arg method of com.sun.management.OperatingSystemMXBean (public
+     * interface, no setAccessible needed). Returns null if not available on this JVM.
+     */
+    static Method lookupOsMethod(Object bean, String name) {
+        return lookupInterfaceMethod("com.sun.management.OperatingSystemMXBean", bean, name);
+    }
+
+    /** Look up a public no-arg method on the given interface if bean implements it. */
+    static Method lookupInterfaceMethod(String interfaceName, Object bean, String name) {
+        try {
+            Class itf = Class.forName(interfaceName);
+            if (!itf.isInstance(bean)) return null;
+            return itf.getMethod(name, new Class[0]);
+        } catch (Throwable e) {
+            return null; /* not available (e.g. non-HotSpot JVM, older Java) */
+        }
     }
 
     private double getDoubleValue(Method method) {

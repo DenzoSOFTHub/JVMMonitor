@@ -48,6 +48,7 @@ public class ModuleActivationBar extends JPanel {
         enableBtn = new JButton("Enable " + displayName);
         enableBtn.setBackground(new Color(50, 160, 50));
         enableBtn.setForeground(Color.WHITE);
+        ColoredButtons.style(enableBtn);
         enableBtn.setFocusPainted(false);
         enableBtn.addActionListener(new ActionListener() {
             public void actionPerformed(ActionEvent e) {
@@ -59,6 +60,7 @@ public class ModuleActivationBar extends JPanel {
         disableBtn = new JButton("Disable");
         disableBtn.setBackground(new Color(200, 50, 50));
         disableBtn.setForeground(Color.WHITE);
+        ColoredButtons.style(disableBtn);
         disableBtn.setFocusPainted(false);
         disableBtn.setVisible(false);
         disableBtn.addActionListener(new ActionListener() {

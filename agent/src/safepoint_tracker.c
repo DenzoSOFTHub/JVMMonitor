@@ -79,11 +79,11 @@ static void collect_safepoint_data(safepoint_tracker_t *st, JNIEnv *env) {
 static void *poll_fn(void *arg) {
     safepoint_tracker_t *st = (safepoint_tracker_t *)arg;
     JNIEnv *env;
-    if ((*st->agent->jvm)->AttachCurrentThread(st->agent->jvm, (void **)&env, NULL) != JNI_OK)
+    if (agent_attach_thread("JVMMonitor-Safepoint", &env) != 0)
         return NULL;
     while (jvmmon_atomic_load(&st->running)) {
         collect_safepoint_data(st, env);
-        jvmmon_sleep_ms(st->interval_ms);
+        jvmmon_sleep_while(&st->running, st->interval_ms);
     }
     (*st->agent->jvm)->DetachCurrentThread(st->agent->jvm);
     return NULL;

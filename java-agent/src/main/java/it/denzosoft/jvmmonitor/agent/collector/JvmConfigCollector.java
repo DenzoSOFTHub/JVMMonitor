@@ -7,6 +7,7 @@ import it.denzosoft.jvmmonitor.agent.util.AgentLogger;
 
 import java.lang.management.ManagementFactory;
 import java.lang.management.RuntimeMXBean;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
 
@@ -58,10 +59,10 @@ public class JvmConfigCollector implements Module {
             List<String> vmArgs = rt.getInputArguments();
             Properties sys = System.getProperties();
 
-            String javaVersion = sys.getProperty("java.version", "");
-            String vmName = sys.getProperty("java.vm.name", "");
-            String vmVendor = sys.getProperty("java.vm.vendor", "");
-            String javaHome = sys.getProperty("java.home", "");
+            String javaVersion = ProtocolWriter.truncateUtf8(sys.getProperty("java.version", ""), 256);
+            String vmName = ProtocolWriter.truncateUtf8(sys.getProperty("java.vm.name", ""), 256);
+            String vmVendor = ProtocolWriter.truncateUtf8(sys.getProperty("java.vm.vendor", ""), 256);
+            String javaHome = ProtocolWriter.truncateUtf8(sys.getProperty("java.home", ""), 1024);
 
             ProtocolWriter.PayloadBuilder pb = ProtocolWriter.payload();
             pb.writeU64(System.currentTimeMillis());
@@ -73,24 +74,41 @@ public class JvmConfigCollector implements Module {
             pb.writeU64(rt.getUptime());
             pb.writeI32(Runtime.getRuntime().availableProcessors());
 
+            /* Byte budget: header strings + properties are written in full (bounded),
+             * vm args fill the remaining space. */
+            String[] propValues = new String[RELEVANT_PROPS.length];
+            int budget = ProtocolWriter.MAX_PAYLOAD - 8 - 8 - 8 - 4 - 2 - 2
+                    - (2 + ProtocolWriter.utf8Length(javaVersion))
+                    - (2 + ProtocolWriter.utf8Length(vmName))
+                    - (2 + ProtocolWriter.utf8Length(vmVendor))
+                    - (2 + ProtocolWriter.utf8Length(javaHome));
+            for (int i = 0; i < RELEVANT_PROPS.length; i++) {
+                propValues[i] = ProtocolWriter.truncateUtf8(sys.getProperty(RELEVANT_PROPS[i], ""), 256);
+                budget -= 2 + ProtocolWriter.utf8Length(RELEVANT_PROPS[i]) + 2 + ProtocolWriter.utf8Length(propValues[i]);
+            }
+
             int argCount = vmArgs != null ? vmArgs.size() : 0;
-            /* Cap at 256 args and truncate each to 512 chars to avoid overflow */
+            /* Cap at 256 args, truncate each to 512 bytes, stop when the budget is used up */
             if (argCount > 256) argCount = 256;
-            pb.writeU16(argCount);
+            List<String> args = new ArrayList<String>();
             for (int i = 0; i < argCount; i++) {
                 String a = vmArgs.get(i);
-                if (a == null) a = "";
-                if (a.length() > 512) a = a.substring(0, 512);
-                pb.writeString(a);
+                a = ProtocolWriter.truncateUtf8(a != null ? a : "", 512);
+                int size = 2 + ProtocolWriter.utf8Length(a);
+                if (size > budget) break;
+                budget -= size;
+                args.add(a);
+            }
+            argCount = args.size();
+            pb.writeU16(argCount);
+            for (int i = 0; i < argCount; i++) {
+                pb.writeString(args.get(i));
             }
 
             pb.writeU16(RELEVANT_PROPS.length);
             for (int i = 0; i < RELEVANT_PROPS.length; i++) {
-                String k = RELEVANT_PROPS[i];
-                String v = sys.getProperty(k, "");
-                if (v.length() > 256) v = v.substring(0, 256);
-                pb.writeString(k);
-                pb.writeString(v);
+                pb.writeString(RELEVANT_PROPS[i]);
+                pb.writeString(propValues[i]);
             }
 
             queue.enqueue(pb.buildMessage(MSG_JVM_CONFIG));

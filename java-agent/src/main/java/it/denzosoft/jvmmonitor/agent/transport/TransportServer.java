@@ -2,6 +2,7 @@ package it.denzosoft.jvmmonitor.agent.transport;
 
 import it.denzosoft.jvmmonitor.agent.AgentConfig;
 import it.denzosoft.jvmmonitor.agent.command.CommandDispatcher;
+import it.denzosoft.jvmmonitor.agent.instrument.BootBridgeInstaller;
 import it.denzosoft.jvmmonitor.agent.module.ModuleRegistry;
 import it.denzosoft.jvmmonitor.agent.util.AgentLogger;
 
@@ -46,6 +47,7 @@ public class TransportServer {
         running = true;
         acceptThread = new Thread(new Runnable() {
             public void run() {
+                BootBridgeInstaller.suppressCurrentThread();
                 acceptLoop();
             }
         }, "jvmmonitor-accept");
@@ -64,12 +66,16 @@ public class TransportServer {
     private void acceptLoop() {
         ServerSocket server = null;
         try {
-            server = new ServerSocket(config.getPort());
+            String bind = config.getBindAddress();
+            server = bind == null
+                    ? new ServerSocket(config.getPort())
+                    : new ServerSocket(config.getPort(), 50, InetAddress.getByName(bind));
             server.setSoTimeout(2000);
-            AgentLogger.info("Listening on port " + config.getPort());
+            AgentLogger.info("Listening on " + (config.getBindAddress() == null ? "0.0.0.0" : config.getBindAddress())
+                    + ":" + config.getPort());
 
+            AgentLogger.info("Waiting for collector connection...");
             while (running) {
-                AgentLogger.info("Waiting for collector connection...");
                 Socket socket;
                 try {
                     socket = server.accept();
@@ -83,8 +89,10 @@ public class TransportServer {
                     try { clientSocket.close(); } catch (IOException e) { /* ignore */ }
                 }
                 clientSocket = socket;
+                connectionEpoch++;
 
                 handleClient(socket);
+                AgentLogger.info("Waiting for collector connection...");
             }
         } catch (IOException e) {
             if (running) {
@@ -95,6 +103,13 @@ public class TransportServer {
                 try { server.close(); } catch (IOException e) { /* ignore */ }
             }
         }
+    }
+
+    /** Incremented on every new collector connection: per-connection caches (e.g. METHOD_INFO already sent) must reset. */
+    private static volatile int connectionEpoch = 0;
+
+    public static int getConnectionEpoch() {
+        return connectionEpoch;
     }
 
     private void handleClient(final Socket socket) {
@@ -109,6 +124,7 @@ public class TransportServer {
         /* Send thread */
         Thread sendThread = new Thread(new Runnable() {
             public void run() {
+                BootBridgeInstaller.suppressCurrentThread();
                 sendLoop(socket);
             }
         }, "jvmmonitor-send");
@@ -118,6 +134,7 @@ public class TransportServer {
         /* Recv thread (commands from collector) */
         Thread recvThread = new Thread(new Runnable() {
             public void run() {
+                BootBridgeInstaller.suppressCurrentThread();
                 recvLoop(socket);
             }
         }, "jvmmonitor-recv");

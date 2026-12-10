@@ -31,7 +31,8 @@ public class ClassBrowserPanel extends JPanel {
     private final JLabel statusLabel;
 
     /* Accumulated class names from agent responses */
-    private final List receivedClasses = new ArrayList();
+    /* Filled by the connection reader thread, read on the EDT */
+    private final List receivedClasses = Collections.synchronizedList(new ArrayList());
 
     public ClassBrowserPanel(JVMMonitorCollector collector) {
         this.collector = collector;
@@ -47,6 +48,7 @@ public class ClassBrowserPanel extends JPanel {
         JButton searchBtn = new JButton("Load Classes");
         searchBtn.setBackground(new Color(50, 130, 200));
         searchBtn.setForeground(Color.WHITE);
+        ColoredButtons.style(searchBtn);
         searchBtn.addActionListener(new ActionListener() {
             public void actionPerformed(ActionEvent e) { loadClasses(); }
         });

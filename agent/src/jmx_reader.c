@@ -36,7 +36,7 @@ static void send_mbean_list_impl(jmx_reader_t *jr, JNIEnv *env) {
     if (queryNames == NULL) goto cleanup;
 
     jobject nameSet = (*env)->CallObjectMethod(env, server, queryNames, NULL, NULL);
-    if (nameSet == NULL) goto cleanup;
+    if ((*env)->ExceptionCheck(env) || nameSet == NULL) goto cleanup;
 
     /* Convert Set to array */
     jclass setClass = (*env)->GetObjectClass(env, nameSet);
@@ -98,18 +98,24 @@ static int ensure_cpu_cached(jmx_reader_t *jr, JNIEnv *env) {
 
     jclass mf = (*env)->FindClass(env, "java/lang/management/ManagementFactory");
     if (mf == NULL) { (*env)->ExceptionClear(env); return 0; }
-    jr->mf_global = (jclass)(*env)->NewGlobalRef(env, mf);
+    if (jr->mf_global == NULL) {
+        jr->mf_global = (jclass)(*env)->NewGlobalRef(env, mf);
+    }
     (*env)->DeleteLocalRef(env, mf);
+    if (jr->mf_global == NULL) return 0;
 
     jr->getOS = (*env)->GetStaticMethodID(env, jr->mf_global,
         "getOperatingSystemMXBean", "()Ljava/lang/management/OperatingSystemMXBean;");
     if (jr->getOS == NULL) { (*env)->ExceptionClear(env); return 0; }
 
     jobject osBean = (*env)->CallStaticObjectMethod(env, jr->mf_global, jr->getOS);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     if (osBean == NULL) return 0;
 
     jclass osClass = (*env)->GetObjectClass(env, osBean);
-    jr->os_class_global = (jclass)(*env)->NewGlobalRef(env, osClass);
+    if (jr->os_class_global == NULL) {
+        jr->os_class_global = (jclass)(*env)->NewGlobalRef(env, osClass);
+    }
     (*env)->DeleteLocalRef(env, osClass);
     (*env)->DeleteLocalRef(env, osBean);
 
@@ -387,7 +393,8 @@ static void send_platform_info_impl(jmx_reader_t *jr, JNIEnv *env) {
             }
         }
 
-        (*env)->DeleteLocalRef(env, mf);
+        /* Only delete when mf is a local ref (never the cached global ref) */
+        if (mf != jr->mf_global) (*env)->DeleteLocalRef(env, mf);
     }
 
     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
@@ -436,8 +443,9 @@ static void send_subscribed_mbean(jmx_reader_t *jr, JNIEnv *env,
     jclass infoClass = (*env)->GetObjectClass(env, mbeanInfo);
     jmethodID getAttrs = (*env)->GetMethodID(env, infoClass, "getAttributes",
         "()[Ljavax/management/MBeanAttributeInfo;");
+    if (getAttrs == NULL) goto cleanup;
     jobjectArray attrInfos = (jobjectArray)(*env)->CallObjectMethod(env, mbeanInfo, getAttrs);
-    if (attrInfos == NULL) goto cleanup;
+    if ((*env)->ExceptionCheck(env) || attrInfos == NULL) goto cleanup;
 
     jint attrCount = (*env)->GetArrayLength(env, attrInfos);
 
@@ -458,6 +466,7 @@ static void send_subscribed_mbean(jmx_reader_t *jr, JNIEnv *env,
     jmethodID getAttrName = (*env)->GetMethodID(env, attrInfoClass, "getName",
         "()Ljava/lang/String;");
     jmethodID isReadable = (*env)->GetMethodID(env, attrInfoClass, "isReadable", "()Z");
+    if (getAttribute == NULL || getAttrName == NULL || isReadable == NULL) goto cleanup;
 
     int sentAttrs = 0;
     jint ai;
@@ -466,12 +475,14 @@ static void send_subscribed_mbean(jmx_reader_t *jr, JNIEnv *env,
         if (attrInfo == NULL) continue;
 
         jboolean readable = (*env)->CallBooleanMethod(env, attrInfo, isReadable);
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); readable = JNI_FALSE; }
         if (!readable) {
             (*env)->DeleteLocalRef(env, attrInfo);
             continue;
         }
 
         jstring attrNameStr = (jstring)(*env)->CallObjectMethod(env, attrInfo, getAttrName);
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); attrNameStr = NULL; }
         if (attrNameStr == NULL) {
             (*env)->DeleteLocalRef(env, attrInfo);
             continue;
@@ -494,6 +505,7 @@ static void send_subscribed_mbean(jmx_reader_t *jr, JNIEnv *env,
             jmethodID toString = (*env)->GetMethodID(env, valClass, "toString",
                 "()Ljava/lang/String;");
             jstring valStr = (jstring)(*env)->CallObjectMethod(env, attrValue, toString);
+            if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); valStr = NULL; }
 
             if (valStr != NULL) {
                 const char *vchars = (*env)->GetStringUTFChars(env, valStr, NULL);
@@ -512,8 +524,8 @@ static void send_subscribed_mbean(jmx_reader_t *jr, JNIEnv *env,
                 (*env)->DeleteLocalRef(env, valStr);
             }
             (*env)->DeleteLocalRef(env, valClass);
-            (*env)->ReleaseStringUTFChars(env, attrNameStr, aname);
         }
+        if (aname != NULL) (*env)->ReleaseStringUTFChars(env, attrNameStr, aname);
 
         if (attrValue) (*env)->DeleteLocalRef(env, attrValue);
         (*env)->DeleteLocalRef(env, attrNameStr);
@@ -539,13 +551,13 @@ static void *jmx_poll_thread_fn(void *arg) {
     jmx_reader_t *jr = (jmx_reader_t *)arg;
     JNIEnv *env;
 
-    if ((*jr->agent->jvm)->AttachCurrentThread(jr->agent->jvm, (void **)&env, NULL) != JNI_OK) {
+    if (agent_attach_thread("JVMMonitor-Jmx", &env) != 0) {
         LOG_ERROR("JMX reader: failed to attach thread to JVM");
         return NULL;
     }
 
     /* Send initial platform info and MBean list */
-    jvmmon_sleep_ms(2000); /* wait for agent to fully start */
+    jvmmon_sleep_while(&jr->running, 2000); /* wait for agent to fully start */
     if (jvmmon_atomic_load(&jr->running)) {
         send_platform_info_impl(jr, env);
         send_mbean_list_impl(jr, env);
@@ -557,7 +569,7 @@ static void *jmx_poll_thread_fn(void *arg) {
          * Without this, the local ref table overflows after ~500 iterations. */
         if ((*env)->PushLocalFrame(env, 128) != 0) {
             if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
-            jvmmon_sleep_ms(jr->interval_ms);
+            jvmmon_sleep_while(&jr->running, jr->interval_ms);
             continue;
         }
 
@@ -582,7 +594,7 @@ static void *jmx_poll_thread_fn(void *arg) {
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
         (*env)->PopLocalFrame(env, NULL);
 
-        jvmmon_sleep_ms(jr->interval_ms);
+        jvmmon_sleep_while(&jr->running, jr->interval_ms);
     }
 
     (*jr->agent->jvm)->DetachCurrentThread(jr->agent->jvm);
@@ -624,6 +636,444 @@ void jmx_reader_send_mbean_list(jmx_reader_t *jr) {
     if ((*jr->agent->jvm)->GetEnv(jr->agent->jvm, (void **)&env, JNI_VERSION_1_6) == JNI_OK) {
         send_mbean_list_impl(jr, env);
     }
+}
+
+/* ── MBean attributes (JMX browser: DIAG_CMD_JMX_GET_ATTRS 0x34) ──────────
+ * Same response as the Java agent (JmxBrowser.handleGetAttrs):
+ *   u8 MBEAN_ATTRS, u64 timestamp, str mbeanName,
+ *   { str key, str value }*, str "", str ""   (empty key terminates)
+ * CompositeData values are decomposed into "attr.subkey" pairs, TabularData
+ * shows its row count, arrays are formatted like Arrays.toString (Object[]:
+ * first 10 elements). Keys are cut at 200 bytes, values at 500; pairs are added
+ * while they fit in a 7800-byte budget (protocol payload cap is 8192).
+ * On failure (bad name, unknown MBean) a single "_error" pair is sent. */
+
+#define JMX_ATTR_BUDGET  7800
+#define JMX_KEY_MAX      200
+#define JMX_VALUE_MAX    500
+#define JMX_ERROR_MAX    1000
+
+typedef struct {
+    uint8_t *buf;
+    int      off;
+    int      budget;
+} jmx_attr_out_t;
+
+typedef struct {
+    jclass    object_array;      /* [Ljava/lang/Object; */
+    jclass    composite_data;
+    jclass    tabular_data;
+    jclass    arrays;
+    jmethodID obj_to_string;
+    jmethodID obj_get_class;
+    jmethodID class_get_name;
+    jmethodID cd_get_type;       /* CompositeData.getCompositeType() */
+    jmethodID cd_get;            /* CompositeData.get(String) */
+    jmethodID ct_key_set;        /* CompositeType.keySet() */
+    jmethodID set_to_array;      /* Set.toArray() */
+    jmethodID td_size;           /* TabularData.size() */
+} jmx_fmt_ctx_t;
+
+/* Length of s cut to at most max bytes without splitting a UTF-8 sequence */
+static uint16_t utf8_cut_len(const char *s, int max) {
+    int len = (int)strlen(s);
+    if (len <= max) return (uint16_t)len;
+    len = max;
+    while (len > 0 && (((unsigned char)s[len]) & 0xC0) == 0x80) len--;
+    return (uint16_t)len;
+}
+
+/* Append a (key, value) pair if it fits the remaining budget. When it does not
+ * fit nothing is written and the budget becomes negative (stops enumeration). */
+static int jmx_attr_append(jmx_attr_out_t *o, const char *key, const char *value) {
+    uint16_t kl, vl;
+    int size;
+    if (key == NULL) key = "";
+    if (value == NULL) value = "null";
+    kl = utf8_cut_len(key, JMX_KEY_MAX);
+    vl = utf8_cut_len(value, JMX_VALUE_MAX);
+    size = 4 + kl + vl;
+    if (size > o->budget) {
+        o->budget = -1;
+        return -1;
+    }
+    o->off += protocol_encode_string(o->buf + o->off, key, kl);
+    o->off += protocol_encode_string(o->buf + o->off, value, vl);
+    o->budget -= size;
+    return 0;
+}
+
+/* Copy a Java string (modified UTF-8) into out, cut at a character boundary */
+static void jstring_copy(JNIEnv *env, jstring s, char *out, int out_len) {
+    const char *chars;
+    uint16_t n;
+    out[0] = '\0';
+    if (s == NULL || out_len <= 1) return;
+    chars = (*env)->GetStringUTFChars(env, s, NULL);
+    if (chars == NULL) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        return;
+    }
+    n = utf8_cut_len(chars, out_len - 1);
+    memcpy(out, chars, n);
+    out[n] = '\0';
+    (*env)->ReleaseStringUTFChars(env, s, chars);
+}
+
+/* obj.toString() into out ("null" for NULL, "?" if toString throws) */
+static void jobject_to_cstr(JNIEnv *env, jmx_fmt_ctx_t *c, jobject obj, char *out, int out_len) {
+    jstring s;
+    if (obj == NULL) {
+        snprintf(out, (size_t)out_len, "null");
+        return;
+    }
+    s = (jstring)(*env)->CallObjectMethod(env, obj, c->obj_to_string);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        snprintf(out, (size_t)out_len, "?");
+        return;
+    }
+    jstring_copy(env, s, out, out_len);
+    if (s) (*env)->DeleteLocalRef(env, s);
+}
+
+/* Format a value like JmxBrowser.formatValue / formatArray */
+static void jmx_format_value(JNIEnv *env, jmx_fmt_ctx_t *c, jobject v, char *out, int out_len) {
+    jclass cls;
+    jstring jname;
+    char cname[64];
+
+    if (v == NULL) {
+        snprintf(out, (size_t)out_len, "null");
+        return;
+    }
+    if (c->object_array != NULL && (*env)->IsInstanceOf(env, v, c->object_array)) {
+        jsize n = (*env)->GetArrayLength(env, (jobjectArray)v);
+        jsize i, limit = n < 10 ? n : 10;
+        int pos;
+        if (n == 0) {
+            snprintf(out, (size_t)out_len, "[]");
+            return;
+        }
+        pos = snprintf(out, (size_t)out_len, "[");
+        for (i = 0; i < limit && pos < out_len - 1; i++) {
+            char elem[JMX_VALUE_MAX + 1];
+            jobject e = (*env)->GetObjectArrayElement(env, (jobjectArray)v, i);
+            if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); e = NULL; }
+            jobject_to_cstr(env, c, e, elem, (int)sizeof(elem));
+            if (e) (*env)->DeleteLocalRef(env, e);
+            pos += snprintf(out + pos, (size_t)(out_len - pos), "%s%s", i > 0 ? ", " : "", elem);
+        }
+        if (pos < out_len - 1 && n > limit) {
+            pos += snprintf(out + pos, (size_t)(out_len - pos), ", ... (%d total)", (int)n);
+        }
+        if (pos < out_len - 1) snprintf(out + pos, (size_t)(out_len - pos), "]");
+        return;
+    }
+
+    /* Primitive arrays: java.util.Arrays.toString(x[]) */
+    cls = (jclass)(*env)->CallObjectMethod(env, v, c->obj_get_class);
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); cls = NULL; }
+    cname[0] = '\0';
+    if (cls != NULL) {
+        jname = (jstring)(*env)->CallObjectMethod(env, cls, c->class_get_name);
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); jname = NULL; }
+        jstring_copy(env, jname, cname, (int)sizeof(cname));
+        if (jname) (*env)->DeleteLocalRef(env, jname);
+        (*env)->DeleteLocalRef(env, cls);
+    }
+    if (cname[0] == '[' && cname[1] != '\0' && cname[2] == '\0' && c->arrays != NULL) {
+        char sig[32];
+        jmethodID ts;
+        snprintf(sig, sizeof(sig), "(%s)Ljava/lang/String;", cname);
+        ts = (*env)->GetStaticMethodID(env, c->arrays, "toString", sig);
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); ts = NULL; }
+        if (ts != NULL) {
+            jstring s = (jstring)(*env)->CallStaticObjectMethod(env, c->arrays, ts, v);
+            if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); s = NULL; }
+            if (s != NULL) {
+                jstring_copy(env, s, out, out_len);
+                (*env)->DeleteLocalRef(env, s);
+                return;
+            }
+        }
+    }
+    jobject_to_cstr(env, c, v, out, out_len);
+}
+
+/* "SimpleName: message" of the pending Java exception (cleared) */
+static void jmx_describe_exception(JNIEnv *env, jmx_fmt_ctx_t *c, char *out, int out_len) {
+    jthrowable t = (*env)->ExceptionOccurred(env);
+    jclass tc;
+    char simple[256] = "Exception";
+    char msg[JMX_ERROR_MAX] = "";
+
+    (*env)->ExceptionClear(env);
+    if (t == NULL) {
+        snprintf(out, (size_t)out_len, "Error: unknown failure");
+        return;
+    }
+    tc = (*env)->GetObjectClass(env, t);
+    if (tc != NULL) {
+        jmethodID gsn = (*env)->GetMethodID(env, tc, "getClass", "()Ljava/lang/Class;");
+        jmethodID gm = (*env)->GetMethodID(env, tc, "getMessage", "()Ljava/lang/String;");
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); gsn = NULL; gm = NULL; }
+        if (gsn != NULL) {
+            jobject k = (*env)->CallObjectMethod(env, t, gsn);
+            if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); k = NULL; }
+            if (k != NULL) {
+                jclass classClass = (*env)->GetObjectClass(env, k);
+                jmethodID getSimple = (*env)->GetMethodID(env, classClass, "getSimpleName",
+                                                          "()Ljava/lang/String;");
+                if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); getSimple = NULL; }
+                if (getSimple != NULL) {
+                    jstring sn = (jstring)(*env)->CallObjectMethod(env, k, getSimple);
+                    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); sn = NULL; }
+                    jstring_copy(env, sn, simple, (int)sizeof(simple));
+                    if (sn) (*env)->DeleteLocalRef(env, sn);
+                }
+                (*env)->DeleteLocalRef(env, classClass);
+                (*env)->DeleteLocalRef(env, k);
+            }
+        }
+        if (gm != NULL) {
+            jstring m = (jstring)(*env)->CallObjectMethod(env, t, gm);
+            if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); m = NULL; }
+            if (m != NULL) {
+                jstring_copy(env, m, msg, (int)sizeof(msg));
+                (*env)->DeleteLocalRef(env, m);
+            } else {
+                snprintf(msg, sizeof(msg), "null");
+            }
+        }
+        (*env)->DeleteLocalRef(env, tc);
+    }
+    (*env)->DeleteLocalRef(env, t);
+    (void)c;
+    snprintf(out, (size_t)out_len, "%s: %s", simple, msg);
+}
+
+static int jmx_attrs_header(uint8_t *payload, const char *mbean_name, uint16_t nlen) {
+    int off = 0;
+    off += protocol_encode_u8(payload + off, JMX_SUBTYPE_MBEAN_ATTRS);
+    off += protocol_encode_u64(payload + off, jvmmon_time_millis());
+    off += protocol_encode_string(payload + off, mbean_name, nlen);
+    return off;
+}
+
+static void jmx_send_attrs_error(const char *mbean_name, uint16_t nlen, const char *desc) {
+    uint8_t payload[JVMMON_MAX_PAYLOAD];
+    int off = jmx_attrs_header(payload, mbean_name, nlen);
+    uint16_t dl = utf8_cut_len(desc, JMX_ERROR_MAX);
+    off += protocol_encode_string(payload + off, "_error", 6);
+    off += protocol_encode_string(payload + off, desc, dl);
+    off += protocol_encode_string(payload + off, "", 0);
+    off += protocol_encode_string(payload + off, "", 0);
+    agent_send_message(JVMMON_MSG_JMX_DATA, payload, (uint32_t)off);
+}
+
+static jclass find_class_quiet(JNIEnv *env, const char *name) {
+    jclass c = (*env)->FindClass(env, name);
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); c = NULL; }
+    return c;
+}
+
+static jmethodID method_quiet(JNIEnv *env, jclass c, const char *name, const char *sig) {
+    jmethodID m;
+    if (c == NULL) return NULL;
+    m = (*env)->GetMethodID(env, c, name, sig);
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); m = NULL; }
+    return m;
+}
+
+/* Called inside a local frame (all local refs are released by the caller) */
+static void send_mbean_attrs_impl(JNIEnv *env, const char *mbean_name) {
+    uint8_t payload[JVMMON_MAX_PAYLOAD];
+    char err[JMX_ERROR_MAX + 64];
+    jmx_attr_out_t out;
+    jmx_fmt_ctx_t c;
+    uint16_t nlen = utf8_cut_len(mbean_name, 1024);
+    jobject server, objName, info;
+    jobjectArray attrInfos;
+    jclass onClass, serverIf, infoClass, attrInfoClass, objectClass, classClass, compositeType, setIf;
+    jmethodID onCtor, getInfo, getAttribute, getAttrs, getAttrName, isReadable;
+    jstring jname;
+    jint attrCount, ai;
+
+    memset(&c, 0, sizeof(c));
+    server = get_platform_mbean_server(env);
+    if ((*env)->ExceptionCheck(env) || server == NULL) {
+        if ((*env)->ExceptionCheck(env)) jmx_describe_exception(env, &c, err, (int)sizeof(err));
+        else snprintf(err, sizeof(err), "MBeanServer not available");
+        jmx_send_attrs_error(mbean_name, nlen, err);
+        return;
+    }
+
+    objectClass   = find_class_quiet(env, "java/lang/Object");
+    classClass    = find_class_quiet(env, "java/lang/Class");
+    onClass       = find_class_quiet(env, "javax/management/ObjectName");
+    serverIf      = find_class_quiet(env, "javax/management/MBeanServer");
+    infoClass     = find_class_quiet(env, "javax/management/MBeanInfo");
+    attrInfoClass = find_class_quiet(env, "javax/management/MBeanAttributeInfo");
+    compositeType = find_class_quiet(env, "javax/management/openmbean/CompositeType");
+    setIf         = find_class_quiet(env, "java/util/Set");
+    c.object_array   = find_class_quiet(env, "[Ljava/lang/Object;");
+    c.composite_data = find_class_quiet(env, "javax/management/openmbean/CompositeData");
+    c.tabular_data   = find_class_quiet(env, "javax/management/openmbean/TabularData");
+    c.arrays         = find_class_quiet(env, "java/util/Arrays");
+
+    c.obj_to_string  = method_quiet(env, objectClass, "toString", "()Ljava/lang/String;");
+    c.obj_get_class  = method_quiet(env, objectClass, "getClass", "()Ljava/lang/Class;");
+    c.class_get_name = method_quiet(env, classClass, "getName", "()Ljava/lang/String;");
+    c.cd_get_type    = method_quiet(env, c.composite_data, "getCompositeType",
+                                    "()Ljavax/management/openmbean/CompositeType;");
+    c.cd_get         = method_quiet(env, c.composite_data, "get", "(Ljava/lang/String;)Ljava/lang/Object;");
+    c.ct_key_set     = method_quiet(env, compositeType, "keySet", "()Ljava/util/Set;");
+    c.set_to_array   = method_quiet(env, setIf, "toArray", "()[Ljava/lang/Object;");
+    c.td_size        = method_quiet(env, c.tabular_data, "size", "()I");
+
+    onCtor       = method_quiet(env, onClass, "<init>", "(Ljava/lang/String;)V");
+    getInfo      = method_quiet(env, serverIf, "getMBeanInfo",
+                                "(Ljavax/management/ObjectName;)Ljavax/management/MBeanInfo;");
+    getAttribute = method_quiet(env, serverIf, "getAttribute",
+                                "(Ljavax/management/ObjectName;Ljava/lang/String;)Ljava/lang/Object;");
+    getAttrs     = method_quiet(env, infoClass, "getAttributes",
+                                "()[Ljavax/management/MBeanAttributeInfo;");
+    getAttrName  = method_quiet(env, attrInfoClass, "getName", "()Ljava/lang/String;");
+    isReadable   = method_quiet(env, attrInfoClass, "isReadable", "()Z");
+
+    if (c.obj_to_string == NULL || c.obj_get_class == NULL || c.class_get_name == NULL ||
+        onCtor == NULL || getInfo == NULL || getAttribute == NULL || getAttrs == NULL ||
+        getAttrName == NULL || isReadable == NULL) {
+        jmx_send_attrs_error(mbean_name, nlen, "Error: JMX classes not available");
+        return;
+    }
+
+    jname = (*env)->NewStringUTF(env, mbean_name);
+    if (jname == NULL) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        jmx_send_attrs_error(mbean_name, nlen, "Error: out of memory");
+        return;
+    }
+    objName = (*env)->NewObject(env, onClass, onCtor, jname);
+    if ((*env)->ExceptionCheck(env) || objName == NULL) {
+        jmx_describe_exception(env, &c, err, (int)sizeof(err));
+        jmx_send_attrs_error(mbean_name, nlen, err);
+        return;
+    }
+    info = (*env)->CallObjectMethod(env, server, getInfo, objName);
+    if ((*env)->ExceptionCheck(env) || info == NULL) {
+        if ((*env)->ExceptionCheck(env)) jmx_describe_exception(env, &c, err, (int)sizeof(err));
+        else snprintf(err, sizeof(err), "Error: no MBeanInfo");
+        jmx_send_attrs_error(mbean_name, nlen, err);
+        return;
+    }
+    attrInfos = (jobjectArray)(*env)->CallObjectMethod(env, info, getAttrs);
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); attrInfos = NULL; }
+    attrCount = attrInfos ? (*env)->GetArrayLength(env, attrInfos) : 0;
+
+    out.buf = payload;
+    out.off = jmx_attrs_header(payload, mbean_name, nlen);
+    /* Budget: header + name + terminator (2 empty strings) */
+    out.budget = JMX_ATTR_BUDGET - 1 - 8 - 2 - (int)nlen - 4;
+
+    for (ai = 0; ai < attrCount && out.budget > 0; ai++) {
+        jobject attrInfo, value;
+        jstring attrNameStr;
+        jboolean readable;
+        char aname[JMX_KEY_MAX + 1];
+        char vbuf[JMX_VALUE_MAX + 1];
+
+        if ((*env)->PushLocalFrame(env, 32) != 0) {
+            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+            break;
+        }
+        attrInfo = (*env)->GetObjectArrayElement(env, attrInfos, ai);
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); attrInfo = NULL; }
+        if (attrInfo == NULL) goto next;
+
+        readable = (*env)->CallBooleanMethod(env, attrInfo, isReadable);
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); readable = JNI_FALSE; }
+        if (!readable) goto next;
+
+        attrNameStr = (jstring)(*env)->CallObjectMethod(env, attrInfo, getAttrName);
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); attrNameStr = NULL; }
+        if (attrNameStr == NULL) goto next;
+        jstring_copy(env, attrNameStr, aname, (int)sizeof(aname));
+
+        value = (*env)->CallObjectMethod(env, server, getAttribute, objName, attrNameStr);
+        if ((*env)->ExceptionCheck(env)) {
+            /* Unreadable at runtime (e.g. UnsupportedOperationException): skip */
+            (*env)->ExceptionClear(env);
+            goto next;
+        }
+
+        if (value == NULL) {
+            jmx_attr_append(&out, aname, "null");
+        } else if (c.composite_data != NULL && c.cd_get_type != NULL && c.cd_get != NULL &&
+                   c.ct_key_set != NULL && c.set_to_array != NULL &&
+                   (*env)->IsInstanceOf(env, value, c.composite_data)) {
+            /* Decompose: "attr.subkey" = subvalue for each composite field */
+            jobject type = (*env)->CallObjectMethod(env, value, c.cd_get_type);
+            jobject keys = NULL;
+            jobjectArray karr = NULL;
+            if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); type = NULL; }
+            if (type != NULL) keys = (*env)->CallObjectMethod(env, type, c.ct_key_set);
+            if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); keys = NULL; }
+            if (keys != NULL) karr = (jobjectArray)(*env)->CallObjectMethod(env, keys, c.set_to_array);
+            if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); karr = NULL; }
+            if (karr != NULL) {
+                jsize k, kn = (*env)->GetArrayLength(env, karr);
+                for (k = 0; k < kn && out.budget > 0; k++) {
+                    char key[JMX_KEY_MAX * 2 + 2];
+                    char sub[JMX_KEY_MAX + 1];
+                    jobject kobj = (*env)->GetObjectArrayElement(env, karr, k);
+                    jobject sv;
+                    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); kobj = NULL; }
+                    if (kobj == NULL) continue;
+                    jobject_to_cstr(env, &c, kobj, sub, (int)sizeof(sub));
+                    sv = (*env)->CallObjectMethod(env, value, c.cd_get, kobj);
+                    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); sv = NULL; }
+                    jmx_format_value(env, &c, sv, vbuf, (int)sizeof(vbuf));
+                    snprintf(key, sizeof(key), "%s.%s", aname, sub);
+                    jmx_attr_append(&out, key, vbuf);
+                    if (sv) (*env)->DeleteLocalRef(env, sv);
+                    (*env)->DeleteLocalRef(env, kobj);
+                }
+            }
+        } else if (c.tabular_data != NULL && c.td_size != NULL &&
+                   (*env)->IsInstanceOf(env, value, c.tabular_data)) {
+            jint rows = (*env)->CallIntMethod(env, value, c.td_size);
+            if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); rows = 0; }
+            snprintf(vbuf, sizeof(vbuf), "<TabularData rows=%d>", (int)rows);
+            jmx_attr_append(&out, aname, vbuf);
+        } else {
+            jmx_format_value(env, &c, value, vbuf, (int)sizeof(vbuf));
+            jmx_attr_append(&out, aname, vbuf);
+        }
+    next:
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        (*env)->PopLocalFrame(env, NULL);
+    }
+
+    /* Terminator: empty key + empty value */
+    out.off += protocol_encode_string(payload + out.off, "", 0);
+    out.off += protocol_encode_string(payload + out.off, "", 0);
+    agent_send_message(JVMMON_MSG_JMX_DATA, payload, (uint32_t)out.off);
+    LOG_DEBUG("JMX: sent attrs for %s (%d bytes)", mbean_name, out.off);
+}
+
+void jmx_reader_send_mbean_attrs(jmx_reader_t *jr, const char *mbean_name) {
+    JNIEnv *env;
+    if (jr == NULL || mbean_name == NULL || mbean_name[0] == '\0') return;
+    if ((*jr->agent->jvm)->GetEnv(jr->agent->jvm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) return;
+    if ((*env)->PushLocalFrame(env, 64) != 0) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        return;
+    }
+    send_mbean_attrs_impl(env, mbean_name);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->PopLocalFrame(env, NULL);
 }
 
 void jmx_reader_send_platform_info(jmx_reader_t *jr) {

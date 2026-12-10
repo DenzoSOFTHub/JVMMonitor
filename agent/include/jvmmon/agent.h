@@ -74,17 +74,33 @@ typedef struct {
 
     /* Config */
     int                  collector_port;    /* port agent listens on */
+    char                 bind_addr[64];     /* listen address (option bind), empty = 0.0.0.0 */
     int                  sample_interval_ms;  /* CPU sampling interval (default 10) */
     int                  monitor_interval_ms; /* polling interval for memory/thread (default 1000) */
     int                  log_level;           /* JVMMON_LOG_INFO default */
+    int                  shutdown_dump;       /* 1 = write a diagnostic dump on every VMDeath (option shutdowndump=true) */
     char                 log_file[512];       /* log file path */
 } jvmmon_agent_t;
 
 /* Global agent instance */
 jvmmon_agent_t *agent_get(void);
 
-/* Send a pre-encoded message via the ring buffer */
+/* Send a pre-encoded message via the ring buffer. Thread-safe (producers are
+ * serialized by a spinlock). Must NOT be called from a signal handler. */
 int agent_send_message(uint8_t msg_type, const uint8_t *payload, uint32_t payload_len);
+
+/* Signal-handler variant: tries the producer lock once and drops the message
+ * (returns -1) if it is held. Async-signal-safe; never spins. */
+int agent_send_message_try(uint8_t msg_type, const uint8_t *payload, uint32_t payload_len);
+
+/* Attach the calling native thread to the JVM as a daemon thread named 'name'
+ * (e.g. "JVMMonitor-Memory"). Returns 0 on success. */
+int agent_attach_thread(const char *name, JNIEnv **env_out);
+
+/* Convert a jlocation (bytecode index) of 'method' to a source line number
+ * using the JVMTI line number table. Negative locations (native frames) are
+ * returned unchanged; returns -1 if the method has no line number table. */
+int32_t agent_location_to_line(jmethodID method, jlocation location);
 
 /* Resolve method info from jmethodID */
 int agent_resolve_method(jmethodID method, char *class_buf, int class_len,

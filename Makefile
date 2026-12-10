@@ -7,6 +7,7 @@
 #   make linux        Build Linux agent only
 #   make windows      Build Windows agent only
 #   make java         Build Java collector only
+#   make java-agent   Build pure Java agent only (dist/jvmmonitor-agent.jar)
 #   make clean        Clean all build artifacts
 #
 # Prerequisites:
@@ -64,6 +65,8 @@ COMMON_SRC := $(AGENT_SRC)/protocol.c \
               $(AGENT_SRC)/crash_handler.c \
               $(AGENT_SRC)/agent.c
 
+AGENT_HDRS  := $(wildcard $(AGENT_INC)/*.h $(AGENT_INC)/jvmmon/*.h $(AGENT_INC)/win32/*.h)
+
 LINUX_SRC   := $(AGENT_SRC)/platform_linux.c
 WINDOWS_SRC := $(AGENT_SRC)/platform_win32.c
 
@@ -83,6 +86,11 @@ LDFLAGS_WINDOWS := -shared -lws2_32 -static-libgcc
 LINUX_OUT   := $(DIST_DIR)/linux/jvmmonitor.so
 WINDOWS_OUT := $(DIST_DIR)/windows/jvmmonitor.dll
 JAVA_OUT    := $(DIST_DIR)/jvmmonitor.jar
+JAGENT_OUT  := $(DIST_DIR)/jvmmonitor-agent.jar
+
+# Rebuild the jars when any source or POM changes (not only when the jar is missing)
+JAVA_DEPS   := collector/pom.xml $(shell find collector/src/main -type f 2>/dev/null)
+JAGENT_DEPS := java-agent/pom.xml $(shell find java-agent/src/main -type f 2>/dev/null)
 
 # --- Test sources ---
 TEST_C_SRC  := agent/test/test_main.c
@@ -91,14 +99,15 @@ TEST_C_OUT  := $(DIST_DIR)/test/test_agent
 
 # =============================================================
 
-.PHONY: all linux windows java clean test test-c test-java
+.PHONY: all linux windows java java-agent clean test test-c test-java
 
-all: linux windows java
+all: linux windows java java-agent
 	@echo ""
 	@echo "=== Build complete ==="
 	@echo "  Linux agent:   $(LINUX_OUT)"
 	@echo "  Windows agent: $(WINDOWS_OUT)"
 	@echo "  Collector:     $(JAVA_OUT)"
+	@echo "  Java agent:    $(JAGENT_OUT)"
 
 linux: $(LINUX_OUT)
 
@@ -106,21 +115,31 @@ windows: $(WINDOWS_OUT)
 
 java: $(JAVA_OUT)
 
-$(LINUX_OUT): $(COMMON_SRC) $(LINUX_SRC)
+java-agent: $(JAGENT_OUT)
+
+$(LINUX_OUT): $(COMMON_SRC) $(LINUX_SRC) $(AGENT_HDRS)
 	@mkdir -p $(dir $@)
 	$(CC_LINUX) $(CFLAGS_LINUX) -o $@ $(COMMON_SRC) $(LINUX_SRC) $(LDFLAGS_LINUX)
 	@echo "Built: $@"
 
-$(WINDOWS_OUT): $(COMMON_SRC) $(WINDOWS_SRC)
+$(WINDOWS_OUT): $(COMMON_SRC) $(WINDOWS_SRC) $(AGENT_HDRS)
 	@mkdir -p $(dir $@)
 	$(CC_WINDOWS) $(CFLAGS_WINDOWS) -o $@ $(COMMON_SRC) $(WINDOWS_SRC) $(LDFLAGS_WINDOWS)
 	@echo "Built: $@"
 
-$(JAVA_OUT):
+$(JAVA_OUT): $(JAVA_DEPS)
 	@mkdir -p $(DIST_DIR)
 	cd collector && mvn clean package -q
+	@rm -f $(JAVA_OUT)
 	@cp collector/target/jvmmonitor-collector-*-SNAPSHOT.jar $(JAVA_OUT) 2>/dev/null || \
 	 cp collector/target/jvmmonitor-collector-*.jar $(JAVA_OUT)
+	@echo "Built: $@"
+
+$(JAGENT_OUT): $(JAGENT_DEPS)
+	@mkdir -p $(DIST_DIR)
+	cd java-agent && mvn clean package -q
+	@rm -f $(JAGENT_OUT)   # overwrite in place can leave an empty file on shared folders
+	cp java-agent/target/jvmmonitor-agent.jar $(JAGENT_OUT)
 	@echo "Built: $@"
 
 test: test-c test-java
@@ -132,7 +151,7 @@ test-c: $(TEST_C_OUT)
 	@echo "=== Running C agent tests ==="
 	$(TEST_C_OUT)
 
-$(TEST_C_OUT): $(TEST_C_SRC) $(TEST_C_DEPS)
+$(TEST_C_OUT): $(TEST_C_SRC) $(TEST_C_DEPS) $(AGENT_HDRS)
 	@mkdir -p $(dir $@)
 	$(CC_LINUX) -std=c11 -Wall -Wextra -g -D_GNU_SOURCE \
 		-I$(AGENT_INC) -I$(JNI_INCLUDE) -I$(JNI_INCLUDE_OS) \

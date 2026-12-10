@@ -16,12 +16,22 @@ static int g_initialized = 0;
 static const char *level_names[] = { "ERROR", "INFO", "SUPPORT", "DEBUG" };
 
 int jvmmon_log_init(int log_level, const char *log_file) {
-    g_log_level = log_level;
-    jvmmon_mutex_init(&g_log_mutex);
-    g_initialized = 1;
-
     const char *path = (log_file != NULL) ? log_file : "jvmmonitor-agent.log";
-    g_log_file = fopen(path, "a");
+    FILE *f;
+
+    g_log_level = log_level;
+    if (g_initialized) {
+        /* Re-attach after DETACH: reuse the mutex, reopen the (possibly new) file */
+        f = fopen(path, "a");
+        jvmmon_mutex_lock(&g_log_mutex);
+        if (g_log_file != NULL) fclose(g_log_file);
+        g_log_file = f;
+        jvmmon_mutex_unlock(&g_log_mutex);
+    } else {
+        jvmmon_mutex_init(&g_log_mutex);
+        g_initialized = 1;
+        g_log_file = fopen(path, "a");
+    }
     if (g_log_file == NULL) {
         fprintf(stderr, "[JVMMonitor] WARNING: cannot open log file '%s', logging to stderr only\n", path);
         return -1;
@@ -30,10 +40,12 @@ int jvmmon_log_init(int log_level, const char *log_file) {
 }
 
 void jvmmon_log_close(void) {
+    if (g_initialized) jvmmon_mutex_lock(&g_log_mutex);
     if (g_log_file != NULL) {
         fclose(g_log_file);
         g_log_file = NULL;
     }
+    if (g_initialized) jvmmon_mutex_unlock(&g_log_mutex);
     if (g_initialized) {
         jvmmon_mutex_destroy(&g_log_mutex);
         g_initialized = 0;

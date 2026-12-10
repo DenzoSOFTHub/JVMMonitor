@@ -44,7 +44,6 @@ static void collect_native_mem(native_mem_tracker_t *nm, JNIEnv *env) {
     jstring opName = (*env)->NewStringUTF(env, "vmNativeMemory");
 
     /* params: String[] {"summary"} */
-    jclass strArrayClass = (*env)->FindClass(env, "[Ljava/lang/String;");
     jclass strClass = (*env)->FindClass(env, "java/lang/String");
     jobjectArray innerArr = (*env)->NewObjectArray(env, 1, strClass, NULL);
     (*env)->SetObjectArrayElement(env, innerArr, 0, (*env)->NewStringUTF(env, "summary"));
@@ -97,11 +96,11 @@ fallback:
 static void *poll_fn(void *arg) {
     native_mem_tracker_t *nm = (native_mem_tracker_t *)arg;
     JNIEnv *env;
-    if ((*nm->agent->jvm)->AttachCurrentThread(nm->agent->jvm, (void **)&env, NULL) != JNI_OK)
+    if (agent_attach_thread("JVMMonitor-NativeMem", &env) != 0)
         return NULL;
     while (jvmmon_atomic_load(&nm->running)) {
         collect_native_mem(nm, env);
-        jvmmon_sleep_ms(nm->interval_ms);
+        jvmmon_sleep_while(&nm->running, nm->interval_ms);
     }
     (*nm->agent->jvm)->DetachCurrentThread(nm->agent->jvm);
     return NULL;

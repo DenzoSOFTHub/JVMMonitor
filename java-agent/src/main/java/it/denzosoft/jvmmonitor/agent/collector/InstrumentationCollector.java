@@ -1,8 +1,10 @@
 package it.denzosoft.jvmmonitor.agent.collector;
 
 import it.denzosoft.jvmmonitor.agent.module.Module;
+import it.denzosoft.jvmmonitor.agent.instrument.BootBridgeInstaller;
 import it.denzosoft.jvmmonitor.agent.instrument.InstrumentationRecorder;
 import it.denzosoft.jvmmonitor.agent.instrument.ParamSerializer;
+import it.denzosoft.jvmmonitor.agent.instrument.ProbeRegistry;
 import it.denzosoft.jvmmonitor.agent.instrument.ProbeTransformer;
 import it.denzosoft.jvmmonitor.agent.transport.MessageQueue;
 import it.denzosoft.jvmmonitor.agent.util.AgentLogger;
@@ -79,6 +81,11 @@ public class InstrumentationCollector implements Module {
             return;
         }
 
+        /* Probes on JDK classes (FileInputStream, Socket, Timer, ...) need the bootstrap bridge */
+        if (ProbeRegistry.needsBootstrapBridge(activeProbes)) {
+            BootBridgeInstaller.install(instrumentation);
+        }
+
         active = true;
         InstrumentationRecorder.setRecording(true);
 
@@ -96,11 +103,38 @@ public class InstrumentationCollector implements Module {
         active = false;
         InstrumentationRecorder.setRecording(false);
         if (transformer != null && instrumentation != null) {
-            instrumentation.removeTransformer(transformer);
-            AgentLogger.info("Instrumentation deactivated (" + transformer.getTransformedCount() +
-                    " classes were instrumented)");
+            ProbeTransformer removed = transformer;
             transformer = null;
+            instrumentation.removeTransformer(removed);
+            int restored = restoreOriginalBytecode(removed);
+            AgentLogger.info("Instrumentation deactivated (" + removed.getTransformedCount() +
+                    " classes were instrumented, " + restored + " restored)");
         }
+    }
+
+    /**
+     * Retransform the classes instrumented by the (already removed) transformer so that
+     * they get their original bytecode back. Without this, the injected calls stay in
+     * place after stop/detach.
+     */
+    private int restoreOriginalBytecode(ProbeTransformer removed) {
+        int restored = 0;
+        try {
+            if (!instrumentation.isRetransformClassesSupported()) return 0;
+            List classes = removed.findTransformedClasses(instrumentation.getAllLoadedClasses());
+            for (int i = 0; i < classes.size(); i++) {
+                Class c = (Class) classes.get(i);
+                try {
+                    instrumentation.retransformClasses(new Class[]{c});
+                    restored++;
+                } catch (Throwable t) {
+                    AgentLogger.debug("Cannot restore " + c.getName() + ": " + t);
+                }
+            }
+        } catch (Throwable t) {
+            AgentLogger.debug("Restore of instrumented classes failed: " + t);
+        }
+        return restored;
     }
 
     private void retransformLoadedClasses() {
@@ -112,8 +146,23 @@ public class InstrumentationCollector implements Module {
 
         int retransformed = 0;
         for (int i = 0; i < loaded.length; i++) {
+            ClassLoader cl;
+            try {
+                cl = loaded[i].getClassLoader();
+            } catch (Throwable t) {
+                continue;
+            }
+            if (loaded[i].isInterface() || loaded[i].isArray()) continue;
             String internalName = loaded[i].getName().replace('.', '/');
-            boolean isTarget = targets.contains(internalName);
+            boolean isTarget;
+            if (cl == null) {
+                /* Bootstrap classes (loaded before premain): exact probe targets only, and
+                 * only when the bootstrap bridge is available (injected code calls it) */
+                if (!BootBridgeInstaller.isAvailable() || !targets.contains(internalName)) continue;
+                isTarget = true;
+            } else {
+                isTarget = targets.contains(internalName) || extendsTarget(loaded[i], targets);
+            }
 
             /* Check app packages */
             boolean isAppClass = false;
@@ -132,12 +181,30 @@ public class InstrumentationCollector implements Module {
                 try {
                     instrumentation.retransformClasses(loaded[i]);
                     retransformed++;
-                } catch (Exception e) {
-                    AgentLogger.debug("Cannot retransform " + loaded[i].getName() + ": " + e.getMessage());
+                } catch (Throwable e) {
+                    AgentLogger.debug("Cannot retransform " + loaded[i].getName() + ": " + e);
                 }
             }
         }
 
         AgentLogger.info("Retransformed " + retransformed + " already-loaded classes");
+    }
+
+    /** True if a superclass or an implemented interface (transitively) is a probe target. */
+    private static boolean extendsTarget(Class c, Set targets) {
+        try {
+            Set seen = new HashSet();
+            List todo = new ArrayList();
+            todo.add(c);
+            while (!todo.isEmpty()) {
+                Class k = (Class) todo.remove(todo.size() - 1);
+                if (k == null || !seen.add(k)) continue;
+                if (k != c && targets.contains(k.getName().replace('.', '/'))) return true;
+                todo.add(k.getSuperclass());
+                Class[] itfs = k.getInterfaces();
+                for (int i = 0; i < itfs.length; i++) todo.add(itfs[i]);
+            }
+        } catch (Throwable t) { /* ignore */ }
+        return false;
     }
 }

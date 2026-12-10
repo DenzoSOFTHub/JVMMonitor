@@ -1,8 +1,10 @@
-# JVMMonitor v1.2.0
+# JVMMonitor v1.3.0
 
 A comprehensive JVM profiling, monitoring, and diagnostic tool. Native JVMTI agent (C) and pure Java agent collect performance data from a running JVM and stream it over TCP to a Java collector with CLI, Swing GUI, and integrated Java decompiler.
 
-**Java 1.6+ compatible | Zero external dependencies | ~1 MB single JAR**
+**Java 8+ release jars (sources Java 1.6 compatible) | Zero external dependencies | ~1 MB single JAR**
+
+**Manual:** [Installation, Configuration and User Manual (PDF)](docs/manual/JVMMonitor-Manual-1.3.0.pdf) — source: [docs/manual/JVMMonitor-Manual.md](docs/manual/JVMMonitor-Manual.md)
 
 ## Features
 
@@ -78,7 +80,7 @@ A comprehensive JVM profiling, monitoring, and diagnostic tool. Native JVMTI age
 - **Native Memory** — NMT integration for memory category breakdown
 - **Classloader Stats** — per-loader class count, leak detection
 - **JIT Monitoring** — compilation events, deoptimization tracking
-- **Crash Handler** — automatic diagnostic dump on JVM death or signal (SIGSEGV, SIGABRT, SIGBUS)
+- **Crash Handler** — automatic diagnostic dump (thread dump, agent config, OS info) when the JVM runs out of resources (OutOfMemoryError, native thread exhaustion: `jvmmonitor-oom-<timestamp>.txt`); a normal JVM exit writes no file unless `shutdowndump=true`
 
 ### Session & Export
 - **Session Save/Load** — save entire monitoring session to compressed binary file (`.jvmsession.gz`), reload for offline replay across all panels
@@ -134,15 +136,23 @@ java -cp dist/jvmmonitor.jar it.denzosoft.jvmmonitor.demo.DemoSession
 
 ### Agent Options
 
-Comma-separated in `-agentpath` or attach:
+Comma-separated in `-agentpath` or attach. The native agent accepts `key=value` and `key:value`;
+with `jcmd <pid> JVMTI.agent_load <path>/jvmmonitor.so port:9091` use `key:value`, because jcmd
+parses `key=value` itself and passes only the key to the agent.
+
 
 | Option | Default | Description |
 |---|---|---|
 | `port` | 9090 | TCP port the agent listens on |
+| `bind` | all interfaces | Listen address, e.g. `127.0.0.1` for local collectors only (both agents) |
 | `loglevel` | info | error, info, support, debug |
 | `logfile` | jvmmonitor-agent.log | Agent log file path |
-| `interval` | 10 | CPU sampling interval (ms) |
-| `monitor_interval` | 1000 | Memory/thread polling interval (ms) |
+| `interval` | 10 | Native agent: CPU sampling interval (ms). Java agent: same as `monitor_interval` |
+| `monitor_interval` | 2000 | Memory/thread polling interval (ms) |
+| `sample_interval` | 50 | Java agent: CPU sampling interval (ms) |
+| `shutdowndump` | false | `true`: also write `jvmmonitor-crash-<timestamp>.txt` on every VMDeath (normal exit included) |
+
+> **Security:** the agent protocol has no authentication and no encryption. In production use `bind=127.0.0.1` and an SSH tunnel, or restrict the port with a firewall.
 
 ## GUI Tabs (16)
 
@@ -305,7 +315,7 @@ JVM (JVMTI) → Agent modules → ring_buffer → TCP → Collector → EventSto
 - **Decompiler** = integrated DenzoSOFT Java Decompiler (Java 1.0-25)
 - **Java compatibility** = source 1.6, runs on JDK 6+
 - **Dependencies** = zero external runtime dependencies
-- **Crash handler** = auto-saves diagnostic dump on VMDeath/SIGSEGV/SIGABRT/SIGBUS
+- **Crash handler** = auto-saves diagnostic dump on JVMTI ResourceExhausted (OOM, threads); on VMDeath only with `shutdowndump=true`
 
 ### Production Hardening
 - Thread-safe rate limiter with atomic CAS operations

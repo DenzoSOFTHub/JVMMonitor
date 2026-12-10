@@ -1,68 +1,46 @@
 /*
  * JVMMonitor - Crash Handler Implementation (Production)
- * On JVM death or crash signal, writes a diagnostic dump file.
+ * Writes a diagnostic dump file (agent config, thread dump, OS info):
+ *  - on JVMTI ResourceExhausted (OutOfMemoryError, native thread exhaustion):
+ *    jvmmonitor-oom-<timestamp>.txt, at most one per OOM_DUMP_MIN_INTERVAL_SEC;
+ *  - on VMDeath only when the agent option shutdowndump=true is set:
+ *    jvmmonitor-crash-<timestamp>.txt (a normal JVM exit writes nothing).
  *
- * Signal handler uses ONLY async-signal-safe functions:
- * - write(), open(), close(), _exit()
- * NO: fprintf, fopen, fclose, malloc, localtime, snprintf
+ * No fatal-signal handlers (SIGSEGV/SIGBUS/SIGFPE/SIGILL/SIGABRT) are installed:
+ * HotSpot uses SIGSEGV/SIGBUS internally (implicit null checks, stack banging,
+ * safepoint polls) and replacing its handlers turns ordinary Java exceptions
+ * into process crashes. Real JVM crashes are reported by HotSpot (hs_err_pid).
  *
  * VMDeath handler can use full stdio since it runs in normal context.
  */
 #include "jvmmon/crash_handler.h"
 #include "jvmmon/log.h"
 #include "jvmmon/protocol.h"
+#include "jvmmon/method_cache.h"
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
 
-#ifndef _WIN32
-#include <signal.h>
-#include <unistd.h>
-#include <fcntl.h>
-#endif
-
-static crash_handler_t *g_crash_handler = NULL;
-
-/* Pre-allocated buffer for signal-safe dump */
-static char g_signal_dump_path[512] = "jvmmonitor-crash.txt";
-static char g_signal_buf[4096];
-
-/* ── Async-signal-safe integer-to-string ─────────── */
-static int int_to_str(char *buf, int val) {
-    if (val == 0) { buf[0] = '0'; return 1; }
-    char tmp[16];
-    int len = 0;
-    int neg = 0;
-    /* Handle INT_MIN safely: negate using unsigned to avoid UB */
-    unsigned int uval;
-    if (val < 0) { neg = 1; uval = (unsigned int)(-(val + 1)) + 1u; } else { uval = (unsigned int)val; }
-    while (uval > 0 && len < 15) { tmp[len++] = '0' + (uval % 10); uval /= 10; }
-    int pos = 0;
-    if (neg) buf[pos++] = '-';
-    for (int i = len - 1; i >= 0; i--) buf[pos++] = tmp[i];
-    return pos;
-}
-
-/* ── Safe string append ──────────────────────────── */
-static int safe_append(char *buf, int pos, int max, const char *str) {
-    int i = 0;
-    while (str[i] && pos < max - 1) { buf[pos++] = str[i++]; }
-    return pos;
-}
-
 /* ── VMDeath dump (full stdio available) ─────────── */
 
-static void write_vm_death_dump(crash_handler_t *ch, const char *reason) {
-    char filename[512];
+static void write_dump(crash_handler_t *ch, const char *prefix, const char *reason) {
+    char filename[1100];
     time_t now = time(NULL);
-    struct tm *tm = localtime(&now);
+    struct tm tm_buf;
+    struct tm *tm;
 
+#ifdef _WIN32
+    tm = (localtime_s(&tm_buf, &now) == 0) ? &tm_buf : NULL;
+#else
+    tm = localtime_r(&now, &tm_buf);
+#endif
     if (tm != NULL) {
-        snprintf(filename, sizeof(filename), "jvmmonitor-crash-%04d%02d%02d-%02d%02d%02d.txt",
+        snprintf(filename, sizeof(filename), "%s%s-%04d%02d%02d-%02d%02d%02d.txt",
+                 ch->dump_path, prefix,
                  tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday,
                  tm->tm_hour, tm->tm_min, tm->tm_sec);
     } else {
-        snprintf(filename, sizeof(filename), "jvmmonitor-crash-unknown.txt");
+        snprintf(filename, sizeof(filename), "%s%s-unknown.txt", ch->dump_path, prefix);
     }
 
     FILE *f = fopen(filename, "w");
@@ -71,7 +49,7 @@ static void write_vm_death_dump(crash_handler_t *ch, const char *reason) {
         return;
     }
 
-    fprintf(f, "=== JVMMonitor Crash Dump v1.1.0 ===\n");
+    fprintf(f, "=== JVMMonitor Crash Dump v1.3.0 ===\n");
     fprintf(f, "Reason: %s\n", reason);
     fprintf(f, "PID: %d\n", (int)jvmmon_getpid());
     char hostname[256] = {0};
@@ -119,9 +97,13 @@ static void write_vm_death_dump(crash_handler_t *ch, const char *reason) {
                 (*jvmti)->GetStackTrace(jvmti, threads[i], 0, 32, frames, &frame_count);
                 int j;
                 for (j = 0; j < frame_count; j++) {
-                    char cname[256] = {0}, mname[256] = {0};
-                    agent_resolve_method(frames[j].method, cname, 256, mname, 256, NULL, 0);
-                    fprintf(f, "    at %s.%s\n", cname, mname);
+                    char csig[256] = {0}, cname[256] = {0}, mname[256] = {0};
+                    int32_t line;
+                    agent_resolve_method(frames[j].method, csig, 256, mname, 256, NULL, 0);
+                    mc_sig_to_java_name(csig, cname, (int)sizeof(cname));
+                    line = agent_location_to_line(frames[j].method, frames[j].location);
+                    if (line >= 0) fprintf(f, "    at %s.%s:%d\n", cname, mname, (int)line);
+                    else fprintf(f, "    at %s.%s\n", cname, mname);
                 }
                 fprintf(f, "\n");
 
@@ -152,102 +134,27 @@ static void write_vm_death_dump(crash_handler_t *ch, const char *reason) {
     LOG_INFO("Crash dump saved to %s", filename);
 }
 
-/* ── Signal handler (async-signal-safe ONLY) ─────── */
-
-#ifndef _WIN32
-static void signal_handler(int signum) {
-    /* Build minimal dump using ONLY async-signal-safe functions */
-    int pos = 0;
-    pos = safe_append(g_signal_buf, pos, sizeof(g_signal_buf),
-            "=== JVMMonitor SIGNAL CRASH DUMP ===\nSignal: ");
-    switch (signum) {
-        case SIGSEGV: pos = safe_append(g_signal_buf, pos, sizeof(g_signal_buf), "SIGSEGV"); break;
-        case SIGABRT: pos = safe_append(g_signal_buf, pos, sizeof(g_signal_buf), "SIGABRT"); break;
-        case SIGBUS:  pos = safe_append(g_signal_buf, pos, sizeof(g_signal_buf), "SIGBUS"); break;
-        default:
-            pos = safe_append(g_signal_buf, pos, sizeof(g_signal_buf), "SIG#");
-            pos += int_to_str(g_signal_buf + pos, signum);
-            break;
-    }
-    pos = safe_append(g_signal_buf, pos, sizeof(g_signal_buf), "\nPID: ");
-    pos += int_to_str(g_signal_buf + pos, (int)getpid());
-
-    if (g_crash_handler != NULL) {
-        pos = safe_append(g_signal_buf, pos, sizeof(g_signal_buf), "\nPort: ");
-        pos += int_to_str(g_signal_buf + pos, g_crash_handler->agent->collector_port);
-        pos = safe_append(g_signal_buf, pos, sizeof(g_signal_buf), "\nJVM: ");
-        pos += int_to_str(g_signal_buf + pos, g_crash_handler->agent->jvm_version);
-    }
-
-    pos = safe_append(g_signal_buf, pos, sizeof(g_signal_buf),
-            "\nNOTE: Thread dump skipped (JVMTI unsafe in signal context)\n"
-            "=== End ===\n");
-    g_signal_buf[pos] = '\0';
-
-    /* Write using ONLY async-signal-safe open/write/close */
-    int fd = open(g_signal_dump_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd >= 0) {
-        write(fd, g_signal_buf, pos);
-        close(fd);
-    }
-
-    /* Also write to stderr (async-signal-safe) */
-    write(STDERR_FILENO, g_signal_buf, pos);
-
-    /* Re-raise with default handler */
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = SIG_DFL;
-    sigaction(signum, &sa, NULL);
-    raise(signum);
-}
-#endif
-
 /* ── Public API ──────────────────────────────────── */
 
 crash_handler_t *crash_handler_create(jvmmon_agent_t *agent, const char *dump_dir) {
     crash_handler_t *ch = (crash_handler_t *)jvmmon_calloc(1, sizeof(crash_handler_t));
     if (ch == NULL) return NULL;
     ch->agent = agent;
-
-    /* Pre-compute signal dump path (used in signal handler without malloc) */
     if (dump_dir != NULL && dump_dir[0] != '\0') {
-        snprintf(g_signal_dump_path, sizeof(g_signal_dump_path),
-                 "%s/jvmmonitor-signal-crash.txt", dump_dir);
-    } else {
-        strncpy(g_signal_dump_path, "jvmmonitor-signal-crash.txt", sizeof(g_signal_dump_path) - 1);
+        strncpy(ch->dump_path, dump_dir, sizeof(ch->dump_path) - 1);
+        ch->dump_path[sizeof(ch->dump_path) - 1] = '\0';
     }
 
-    g_crash_handler = ch;
-
-    /* Install signal handlers using sigaction (not signal) */
-#ifndef _WIN32
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = signal_handler;
-    sa.sa_flags = SA_RESETHAND; /* Auto-reset to default after first invocation */
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGSEGV, &sa, NULL);
-    sigaction(SIGABRT, &sa, NULL);
-    sigaction(SIGBUS, &sa, NULL);
-#endif
-
+    /* Intentionally no sigaction() here: see file header. */
     ch->active = 1;
-    LOG_INFO("Crash handler installed (signal dump: %s)", g_signal_dump_path);
+    LOG_INFO("Crash handler installed (dump on ResourceExhausted%s)",
+             agent->shutdown_dump ? " and on VMDeath" : "");
     return ch;
 }
 
 void crash_handler_destroy(crash_handler_t *ch) {
     if (ch != NULL) {
-        g_crash_handler = NULL;
-#ifndef _WIN32
-        struct sigaction sa;
-        memset(&sa, 0, sizeof(sa));
-        sa.sa_handler = SIG_DFL;
-        sigaction(SIGSEGV, &sa, NULL);
-        sigaction(SIGABRT, &sa, NULL);
-        sigaction(SIGBUS, &sa, NULL);
-#endif
+        /* Signal dispositions are never touched, so nothing to restore */
         jvmmon_free(ch);
     }
 }
@@ -255,15 +162,36 @@ void crash_handler_destroy(crash_handler_t *ch) {
 void crash_handler_on_vm_death(crash_handler_t *ch, JNIEnv *jni) {
     (void)jni;
     if (ch == NULL || !ch->active) return;
-    write_vm_death_dump(ch, "VMDeath (normal or abnormal shutdown)");
+    write_dump(ch, "jvmmonitor-crash", "VMDeath (normal or abnormal shutdown)");
+}
+
+void crash_handler_on_resource_exhausted(crash_handler_t *ch, int flags, const char *description) {
+    char reason[512];
+    int32_t now_sec, last;
+
+    if (ch == NULL || !ch->active) return;
+
+    /* Rate limit: OutOfMemoryError is often thrown repeatedly */
+    now_sec = (int32_t)(jvmmon_time_millis() / 1000);
+    last = jvmmon_atomic_load(&ch->last_oom_dump_sec);
+    if (last != 0 && now_sec - last < OOM_DUMP_MIN_INTERVAL_SEC) return;
+    if (jvmmon_atomic_cas(&ch->last_oom_dump_sec, last, now_sec) != last) return;
+
+    snprintf(reason, sizeof(reason), "ResourceExhausted (%s%s%s): %s",
+             (flags & JVMTI_RESOURCE_EXHAUSTED_OOM_ERROR) ? "OutOfMemoryError" : "no error thrown",
+             (flags & JVMTI_RESOURCE_EXHAUSTED_JAVA_HEAP) ? ", Java heap" : "",
+             (flags & JVMTI_RESOURCE_EXHAUSTED_THREADS) ? ", threads" : "",
+             description ? description : "?");
+    LOG_ERROR("%s: writing diagnostic dump", reason);
+    write_dump(ch, "jvmmonitor-oom", reason);
 }
 
 void crash_handler_save_dump(crash_handler_t *ch, const char *reason) {
     if (ch == NULL || !ch->active) return;
-    write_vm_death_dump(ch, reason);
+    write_dump(ch, "jvmmonitor-crash", reason);
 }
 
 void crash_handler_on_signal(crash_handler_t *ch, int signum) {
     (void)ch; (void)signum;
-    /* Signal handler already called directly — this is a no-op */
+    /* No signal handlers are installed (HotSpot owns fatal signals): no-op */
 }

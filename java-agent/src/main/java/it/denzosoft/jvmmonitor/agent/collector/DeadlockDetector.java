@@ -31,6 +31,7 @@ public class DeadlockDetector implements Module {
         /* Run in background to avoid blocking the command dispatcher thread */
         Thread t = new Thread(new Runnable() {
             public void run() {
+                it.denzosoft.jvmmonitor.agent.instrument.BootBridgeInstaller.suppressCurrentThread();
                 detect();
                 active = false;
             }
@@ -75,7 +76,8 @@ public class DeadlockDetector implements Module {
                 }
 
                 pb.writeU16(1); /* chain count */
-                pb.writeString(text.toString());
+                /* Keep the payload under ProtocolWriter.MAX_PAYLOAD */
+                pb.writeString(ProtocolWriter.truncateUtf8(text.toString(), ProtocolWriter.MAX_PAYLOAD - 64));
             } else {
                 pb.writeU16(0); /* no chains */
             }

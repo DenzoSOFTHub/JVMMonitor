@@ -52,6 +52,7 @@ public class CpuProfilerPanel extends JPanel {
         startBtn = new JButton("Start Recording");
         startBtn.setBackground(new Color(50, 160, 50));
         startBtn.setForeground(Color.WHITE);
+        ColoredButtons.style(startBtn);
         startBtn.addActionListener(new ActionListener() {
             public void actionPerformed(ActionEvent e) { startRecording(); }
         });
@@ -59,6 +60,7 @@ public class CpuProfilerPanel extends JPanel {
         stopBtn = new JButton("Stop Recording");
         stopBtn.setBackground(new Color(200, 50, 50));
         stopBtn.setForeground(Color.WHITE);
+        ColoredButtons.style(stopBtn);
         stopBtn.setEnabled(false);
         stopBtn.addActionListener(new ActionListener() {
             public void actionPerformed(ActionEvent e) { stopRecording(); }
@@ -111,6 +113,16 @@ public class CpuProfilerPanel extends JPanel {
         add(split, BorderLayout.CENTER);
     }
 
+    /** The Java agent samples only while its cpu_sampler module is on; the native agent always samples. */
+    private void setAgentSampling(boolean on) {
+        try {
+            it.denzosoft.jvmmonitor.net.AgentConnection conn = collector.getConnection();
+            if (conn != null && conn.isConnected()) conn.setCpuSampling(on);
+        } catch (Exception e) {
+            System.err.println("[JVMMonitor] Cannot " + (on ? "start" : "stop") + " CPU sampling: " + e.getMessage());
+        }
+    }
+
     private void startRecording() {
         recording = true;
         recordingStartTs = System.currentTimeMillis();
@@ -120,6 +132,7 @@ public class CpuProfilerPanel extends JPanel {
         stopBtn.setEnabled(true);
         statusLabel.setText("RECORDING... (samples are being collected)");
         statusLabel.setForeground(Color.RED);
+        setAgentSampling(true);
 
         /* Clear previous results */
         callTreeTable.clear();
@@ -129,6 +142,7 @@ public class CpuProfilerPanel extends JPanel {
     private void stopRecording() {
         recording = false;
         recordingStopTs = System.currentTimeMillis();
+        setAgentSampling(false);
         startBtn.setEnabled(true);
         stopBtn.setEnabled(false);
 

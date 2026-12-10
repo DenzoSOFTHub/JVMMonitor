@@ -59,7 +59,7 @@ public class ExceptionRateRule implements DiagnosticRule {
             if (!e.isCaught()) {
                 uncaught++;
                 lastUncaughtClass = e.getDisplayName();
-                lastUncaughtLocation = e.getThrowClass() + "." + e.getThrowMethod();
+                lastUncaughtLocation = throwLocation(e);
             }
         }
         if (uncaught > 0) {
@@ -82,7 +82,7 @@ public class ExceptionRateRule implements DiagnosticRule {
         Map<String, String> locationClass = new LinkedHashMap<String, String>();
         for (int i = 0; i < recent.size(); i++) {
             ExceptionEvent e = recent.get(i);
-            String loc = e.getThrowClass() + "." + e.getThrowMethod();
+            String loc = throwLocation(e);
             int[] cnt = locationCount.get(loc);
             if (cnt == null) { cnt = new int[]{0}; locationCount.put(loc, cnt); }
             cnt[0]++;
@@ -144,5 +144,34 @@ public class ExceptionRateRule implements DiagnosticRule {
         }
 
         return results;
+    }
+
+    /**
+     * Human-readable throw location: "Class.method" from the throw site, else the first
+     * resolved stack frame, else "unknown". Never returns "." for missing data.
+     */
+    static String throwLocation(ExceptionEvent e) {
+        String loc = joinLocation(e.getThrowClass(), e.getThrowMethod());
+        if (loc != null) return loc;
+        ExceptionEvent.StackFrame[] frames = e.getStackFrames();
+        if (frames != null) {
+            for (int i = 0; i < frames.length; i++) {
+                if (frames[i] == null) continue;
+                String cn = frames[i].getClassName();
+                /* Unresolved method IDs are rendered as "method@0x..." by the connection */
+                if (cn != null && cn.startsWith("method@0x")) continue;
+                loc = joinLocation(cn, frames[i].getMethodName());
+                if (loc != null) return loc;
+            }
+        }
+        return "unknown";
+    }
+
+    private static String joinLocation(String cls, String method) {
+        boolean hasClass = cls != null && cls.length() > 0;
+        boolean hasMethod = method != null && method.length() > 0;
+        if (hasClass && hasMethod) return cls + "." + method;
+        if (hasClass) return cls;
+        return null;
     }
 }

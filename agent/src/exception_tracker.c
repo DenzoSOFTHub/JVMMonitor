@@ -70,7 +70,7 @@ static int rate_check(exception_tracker_t *et) {
     /* Reset window every second — use CAS to prevent double-reset */
     int32_t ws = jvmmon_atomic_load(&et->window_start_sec);
     if (now_sec != ws) {
-        if (jvmmon_atomic_cas(&et->window_start_sec, ws, now_sec)) {
+        if (jvmmon_atomic_cas(&et->window_start_sec, ws, now_sec) == ws) {
             jvmmon_atomic_store(&et->window_sent, 0);
         }
     }
@@ -221,7 +221,9 @@ void exception_tracker_on_exception(exception_tracker_t *et, JNIEnv *jni,
         off += protocol_encode_string(payload + off, cm, (uint16_t)strlen(cm));
     }
 
-    /* Stack trace (top 16 frames) */
+    /* Stack trace (top 16 frames). Locations are converted to source line
+     * numbers here, while the methods are certainly loaded; the transport
+     * send thread emits METHOD_INFO for the frame methods before this message. */
     jvmtiFrameInfo frames[16];
     jint frame_count = 0;
     (*jvmti)->GetStackTrace(jvmti, thread, 0, 16, frames, &frame_count);
@@ -229,7 +231,8 @@ void exception_tracker_on_exception(exception_tracker_t *et, JNIEnv *jni,
     int i;
     for (i = 0; i < frame_count && off < (int)(JVMMON_MAX_PAYLOAD - 20); i++) {
         off += protocol_encode_u64(payload + off, (uint64_t)(uintptr_t)frames[i].method);
-        off += protocol_encode_i32(payload + off, (int32_t)frames[i].location);
+        off += protocol_encode_i32(payload + off,
+                agent_location_to_line(frames[i].method, frames[i].location));
     }
 
     agent_send_message(JVMMON_MSG_EXCEPTION, payload, (uint32_t)off);

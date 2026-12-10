@@ -81,14 +81,31 @@ public class AnalysisContext {
         List<MemorySnapshot> snapshots = store.getMemorySnapshots(
                 now - lastMinutes * 60 * 1000L, now);
         if (snapshots.size() < 2) return 0.0;
-        MemorySnapshot first = snapshots.get(0);
-        MemorySnapshot last = snapshots.get(snapshots.size() - 1);
-        long timeDiffMs = last.getTimestamp() - first.getTimestamp();
-        if (timeDiffMs <= 0) return 0.0;
-        long heapDiff = last.getHeapUsed() - first.getHeapUsed();
-        double hoursElapsed = timeDiffMs / 3600000.0;
-        return (heapDiff / (1024.0 * 1024.0)) / hoursElapsed;
+        long t0 = snapshots.get(0).getTimestamp();
+        long spanMs = snapshots.get(snapshots.size() - 1).getTimestamp() - t0;
+        /* Extrapolating a few seconds of a GC sawtooth to MB/h gives absurd values */
+        if (spanMs < MIN_GROWTH_SPAN_MS) return 0.0;
+
+        /* Least-squares slope of heap used over time: robust to the sawtooth,
+           unlike first-vs-last which depends on where in the GC cycle each sample falls */
+        int n = snapshots.size();
+        double sumX = 0, sumY = 0, sumXY = 0, sumXX = 0;
+        for (int i = 0; i < n; i++) {
+            MemorySnapshot s = snapshots.get(i);
+            double x = (s.getTimestamp() - t0) / 3600000.0;           /* hours */
+            double y = s.getHeapUsed() / (1024.0 * 1024.0);           /* MB */
+            sumX += x;
+            sumY += y;
+            sumXY += x * y;
+            sumXX += x * x;
+        }
+        double denom = n * sumXX - sumX * sumX;
+        if (denom <= 0) return 0.0;
+        return (n * sumXY - sumX * sumY) / denom;
     }
+
+    /** Minimum time span of memory samples before a heap growth rate is reported. */
+    static final long MIN_GROWTH_SPAN_MS = 60 * 1000L;
 
     /* ── Threads ────────────────────────────────────── */
 

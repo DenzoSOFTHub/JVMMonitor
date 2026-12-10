@@ -66,6 +66,59 @@ public final class ProtocolWriter {
         out.write(bytes, 0, bytes.length);
     }
 
+    /**
+     * Number of bytes of the UTF-8 encoding of s (0 for null), computed without allocating.
+     * Unpaired surrogates are counted as 3 bytes, so the result is an upper bound.
+     */
+    public static int utf8Length(String s) {
+        if (s == null) return 0;
+        int n = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 0x80) {
+                n += 1;
+            } else if (c < 0x800) {
+                n += 2;
+            } else if (Character.isHighSurrogate(c) && i + 1 < s.length()
+                    && Character.isLowSurrogate(s.charAt(i + 1))) {
+                n += 4;
+                i++;
+            } else {
+                n += 3;
+            }
+        }
+        return n;
+    }
+
+    /**
+     * Truncate s so that its UTF-8 encoding takes at most maxBytes bytes,
+     * never splitting a surrogate pair. Returns "" for null s or a non-positive maxBytes.
+     */
+    public static String truncateUtf8(String s, int maxBytes) {
+        if (s == null || maxBytes <= 0) return "";
+        int n = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            int w;
+            int chars = 1;
+            if (c < 0x80) {
+                w = 1;
+            } else if (c < 0x800) {
+                w = 2;
+            } else if (Character.isHighSurrogate(c) && i + 1 < s.length()
+                    && Character.isLowSurrogate(s.charAt(i + 1))) {
+                w = 4;
+                chars = 2;
+            } else {
+                w = 3;
+            }
+            if (n + w > maxBytes) return s.substring(0, i);
+            n += w;
+            i += chars - 1;
+        }
+        return s;
+    }
+
     /** Create a new payload builder. */
     public static PayloadBuilder payload() {
         return new PayloadBuilder();
@@ -124,7 +177,7 @@ public final class ProtocolWriter {
             byte[] data = baos.toByteArray();
             if (data.length > MAX_PAYLOAD) {
                 AgentLogger.debug("Payload exceeds MAX_PAYLOAD: " + data.length + " > " + MAX_PAYLOAD
-                        + " — message may be rejected by collector");
+                        + " — message will be dropped by the send queue");
             }
             return data;
         }

@@ -42,6 +42,7 @@ public class AllocRecordingPanel extends JPanel {
         startBtn = new JButton("Start Recording");
         startBtn.setBackground(new Color(50, 160, 50));
         startBtn.setForeground(Color.WHITE);
+        ColoredButtons.style(startBtn);
         startBtn.addActionListener(new ActionListener() {
             public void actionPerformed(ActionEvent e) { startRecording(); }
         });
@@ -49,6 +50,7 @@ public class AllocRecordingPanel extends JPanel {
         stopBtn = new JButton("Stop & Analyze");
         stopBtn.setBackground(new Color(200, 50, 50));
         stopBtn.setForeground(Color.WHITE);
+        ColoredButtons.style(stopBtn);
         stopBtn.setEnabled(false);
         stopBtn.addActionListener(new ActionListener() {
             public void actionPerformed(ActionEvent e) { stopRecording(); }

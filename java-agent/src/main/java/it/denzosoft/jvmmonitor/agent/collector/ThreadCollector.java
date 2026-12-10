@@ -5,7 +5,11 @@ import it.denzosoft.jvmmonitor.agent.transport.MessageQueue;
 import it.denzosoft.jvmmonitor.agent.transport.ProtocolWriter;
 
 import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
 import java.lang.management.ThreadMXBean;
+import java.lang.reflect.Method;
+import java.util.HashMap;
+import java.util.Map;
 
 /** Collects thread states via ThreadMXBean. */
 public class ThreadCollector extends AbstractCollector {
@@ -30,31 +34,22 @@ public class ThreadCollector extends AbstractCollector {
     public int getMaxLevel() { return 2; }
     public boolean isCore() { return true; }
 
+    /* ThreadInfo.isDaemon() exists since Java 9: looked up reflectively (source level 1.6) */
+    private static final Method IS_DAEMON = lookupIsDaemon();
+
     protected void collect() throws Exception {
         long now = System.currentTimeMillis();
         long[] threadIds = threadBean.getAllThreadIds();
-        java.lang.management.ThreadInfo[] infos = threadBean.getThreadInfo(threadIds);
+        ThreadInfo[] infos = threadBean.getThreadInfo(threadIds);
 
-        /* Build daemon lookup map once — O(N) instead of O(N^2) per-thread findThread */
-        java.util.Map daemonMap = new java.util.HashMap();
-        try {
-            int size = Thread.activeCount() * 2;
-            Thread[] allThreads = new Thread[size];
-            int count = Thread.enumerate(allThreads);
-            for (int t = 0; t < count; t++) {
-                if (allThreads[t] != null) {
-                    daemonMap.put(new Long(allThreads[t].getId()),
-                            allThreads[t].isDaemon() ? Boolean.TRUE : Boolean.FALSE);
-                }
-            }
-        } catch (Exception e) { /* ignore */ }
+        /* Java 6-8 fallback: one id -> daemon map per poll, built from all thread groups */
+        Map daemonMap = IS_DAEMON == null ? buildDaemonMap() : null;
 
         for (int i = 0; i < infos.length; i++) {
             if (infos[i] == null) continue;
 
             int state = mapState(infos[i].getThreadState());
-            Boolean d = (Boolean) daemonMap.get(new Long(infos[i].getThreadId()));
-            boolean daemon = d != null ? d.booleanValue() : false;
+            boolean daemon = isDaemon(infos[i], daemonMap);
 
             byte[] msg = ProtocolWriter.payload()
                     .writeU64(now)
@@ -68,6 +63,56 @@ public class ThreadCollector extends AbstractCollector {
         }
     }
 
+    private static Method lookupIsDaemon() {
+        try {
+            return ThreadInfo.class.getMethod("isDaemon", new Class[0]);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    static boolean isDaemon(ThreadInfo info, Map daemonMap) {
+        if (IS_DAEMON != null) {
+            try {
+                return Boolean.TRUE.equals(IS_DAEMON.invoke(info, new Object[0]));
+            } catch (Throwable t) { /* fall through to the map */ }
+        }
+        if (daemonMap == null) return false;
+        Boolean d = (Boolean) daemonMap.get(Long.valueOf(info.getThreadId()));
+        return d != null && d.booleanValue();
+    }
+
+    /**
+     * Map thread id -> daemon flag for every live thread. Thread.enumerate() only covers
+     * the caller's thread group (and its subgroups): system threads such as
+     * "Reference Handler" or "Finalizer" live in the root "system" group, so enumerate
+     * from the root group.
+     */
+    static Map buildDaemonMap() {
+        Map map = new HashMap();
+        try {
+            ThreadGroup root = Thread.currentThread().getThreadGroup();
+            while (root != null && root.getParent() != null) root = root.getParent();
+            if (root == null) return map;
+            int size = root.activeCount() * 2 + 16;
+            for (int attempt = 0; attempt < 4; attempt++) {
+                Thread[] threads = new Thread[size];
+                int count = root.enumerate(threads, true);
+                if (count < threads.length) {
+                    for (int t = 0; t < count; t++) {
+                        if (threads[t] != null) {
+                            map.put(Long.valueOf(threads[t].getId()),
+                                    threads[t].isDaemon() ? Boolean.TRUE : Boolean.FALSE);
+                        }
+                    }
+                    return map;
+                }
+                size *= 2; /* buffer full: some threads may be missing, retry larger */
+            }
+        } catch (Throwable e) { /* security manager or similar: unknown flags stay false */ }
+        return map;
+    }
+
     private static int mapState(Thread.State state) {
         if (state == null) return STATE_NEW;
         switch (state.ordinal()) {
@@ -79,26 +124,5 @@ public class ThreadCollector extends AbstractCollector {
             case 5: return STATE_TERMINATED;   /* TERMINATED */
             default: return STATE_NEW;
         }
-    }
-
-    private static Thread findThread(long id) {
-        int size = Thread.activeCount() * 2;
-        Thread[] threads;
-        int count;
-        for (int attempt = 0; attempt < 3; attempt++) {
-            threads = new Thread[size];
-            count = Thread.enumerate(threads);
-            if (count < threads.length) {
-                for (int i = 0; i < count; i++) {
-                    if (threads[i] != null && threads[i].getId() == id) {
-                        return threads[i];
-                    }
-                }
-                return null;
-            }
-            /* Buffer was full — some threads may have been missed; retry with larger buffer */
-            size = size * 2;
-        }
-        return null;
     }
 }

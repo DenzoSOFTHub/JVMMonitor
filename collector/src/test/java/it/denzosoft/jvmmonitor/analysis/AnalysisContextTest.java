@@ -79,6 +79,31 @@ public class AnalysisContextTest {
     }
 
     @Test
+    public void testHeapGrowthRateIgnoresShortSpan() {
+        long now = System.currentTimeMillis();
+        /* +100 MB in 10 s would extrapolate to 36000 MB/h: too little data, report 0 */
+        store.storeMemorySnapshot(new MemorySnapshot(
+                now - 10000, 100 * 1024 * 1024L, 1024 * 1024 * 1024L, 0, 0));
+        store.storeMemorySnapshot(new MemorySnapshot(
+                now, 200 * 1024 * 1024L, 1024 * 1024 * 1024L, 0, 0));
+        assertEquals(0.0, ctx.getHeapGrowthRateMBPerHour(5), 0.001);
+    }
+
+    @Test
+    public void testHeapGrowthRateSawtoothTrend() {
+        long now = System.currentTimeMillis();
+        /* GC sawtooth (0..90 MB) on top of a 1200 MB/h trend, one sample every 2 s for 4 min */
+        for (int i = 0; i <= 120; i++) {
+            long ts = now - 240000 + i * 2000L;
+            double trendMb = 100 + 1200.0 * (i * 2000L) / 3600000.0;
+            double sawMb = (i % 10) * 10;
+            store.storeMemorySnapshot(new MemorySnapshot(
+                    ts, (long) ((trendMb + sawMb) * 1024 * 1024), 1024 * 1024 * 1024L, 0, 0));
+        }
+        assertEquals(1200.0, ctx.getHeapGrowthRateMBPerHour(5), 150.0);
+    }
+
+    @Test
     public void testHeapGrowthRateStable() {
         long now = System.currentTimeMillis();
         /* Same memory at start and end */
